@@ -147,10 +147,148 @@ struct Compteurs {
     last_push_ms: AtomicU64,
 }
 
+/// Fil propriétaire du flux cpal (voir `AudioOutput::fil_flux`).
+struct FilFlux {
+    /// Détruire cet émetteur réveille le fil, qui libère alors le flux.
+    arret: std::sync::mpsc::Sender<()>,
+    fil: std::thread::JoinHandle<()>,
+}
+
+/// Ce que le callback partage avec `AudioOutput` (tout est `Arc` ou `Copy`).
+struct Partage {
+    ring: Arc<Mutex<VecDeque<f32>>>,
+    volume_bits: Arc<AtomicU32>,
+    playing: Arc<AtomicBool>,
+    compteurs: Arc<Compteurs>,
+    origin: std::time::Instant,
+}
+
+/// Ouvre le périphérique et démarre le flux. **Appelé dans le fil `rmplayer-audio`**, qui garde
+/// le flux : `cpal::Stream` n'est pas `Send`. Renvoie le flux et le format du périphérique.
+fn ouvrir_flux(
+    wanted: Option<&str>,
+    canaux: Option<u16>,
+    partage: Partage,
+) -> Result<(cpal::Stream, u32, u16), String> {
+    let host = cpal::default_host();
+    let device = match wanted.filter(|n| !n.is_empty()) {
+        Some(name) => match find_output_device(&host, name) {
+            Some(device) => {
+                tracing::info!("Périphérique audio demandé retenu: {}", name);
+                device
+            }
+            None => {
+                tracing::warn!(
+                    "Périphérique audio « {} » introuvable — retour au périphérique par défaut",
+                    name
+                );
+                host.default_output_device()
+                    .ok_or_else(|| "Aucun périphérique de sortie audio".to_string())?
+            }
+        },
+        None => host
+            .default_output_device()
+            .ok_or_else(|| "Aucun périphérique de sortie audio".to_string())?,
+    };
+    let defaut = device
+        .default_output_config()
+        .map_err(|e| format!("Config audio par défaut indisponible: {}", e))?;
+    // Disposition des haut-parleurs demandée : on ouvre la sortie avec CE nombre de canaux, à
+    // condition que le périphérique l'accepte ; sinon on garde celui qu'il annonce (le moteur
+    // mixe alors vers lui) et on le dit.
+    let supported = match canaux {
+        Some(n) if n != defaut.channels() => match config_avec_canaux(&device, &defaut, n) {
+            Some(c) => c,
+            None => {
+                tracing::warn!(
+                    "La sortie n'accepte pas {} canaux — {} canaux conservés (mixage vers eux)",
+                    n,
+                    defaut.channels()
+                );
+                defaut
+            }
+        },
+        _ => defaut,
+    };
+    let config: cpal::StreamConfig = supported.config();
+
+    tracing::info!(
+        "Sortie audio: {} — {} Hz, {} canaux ({:?})",
+        device.name().unwrap_or_else(|_| "?".into()),
+        config.sample_rate.0,
+        config.channels,
+        supported.sample_format()
+    );
+
+    let Partage {
+        ring: ring_cb,
+        volume_bits: vol_cb,
+        playing: play_cb,
+        compteurs: compt_cb,
+        origin: orig_cb,
+    } = partage;
+    let err_fn = |e| tracing::error!("Erreur flux audio: {}", e);
+
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    fill_output(
+                        data,
+                        &ring_cb,
+                        &vol_cb,
+                        &play_cb,
+                        &compt_cb,
+                        retard_peripherique(info),
+                        orig_cb,
+                    );
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Création flux audio (f32) impossible: {}", e))?,
+        cpal::SampleFormat::I16 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    let retard = retard_peripherique(info);
+                    let mut tmp = vec![0.0f32; data.len()];
+                    fill_output(
+                        &mut tmp,
+                        &ring_cb,
+                        &vol_cb,
+                        &play_cb,
+                        &compt_cb,
+                        retard,
+                        orig_cb,
+                    );
+                    for (o, s) in data.iter_mut().zip(tmp.iter()) {
+                        *o = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Création flux audio (i16) impossible: {}", e))?,
+        other => {
+            return Err(format!("Format d'échantillon audio non géré: {:?}", other));
+        }
+    };
+
+    stream
+        .play()
+        .map_err(|e| format!("Démarrage flux audio impossible: {}", e))?;
+    Ok((stream, config.sample_rate.0, config.channels))
+}
+
 /// Sortie audio cpal avec tampon circulaire inter-thread.
 pub struct AudioOutput {
-    /// Le flux doit rester vivant : sa destruction attend le thread audio.
-    _stream: cpal::Stream,
+    /// Fil qui possède le flux cpal. `cpal::Stream` n'est pas `Send` : s'il était un champ,
+    /// `AudioOutput` (et donc `VideoPlayer`) ne pourrait pas passer d'un fil à l'autre, et le
+    /// décodage resterait prisonnier du fil de l'interface. Le flux est donc créé, tenu vivant
+    /// et détruit par ce petit fil ; `Drop` le prévient puis l'attend.
+    fil_flux: Option<FilFlux>,
     ring: Arc<Mutex<VecDeque<f32>>>,
     /// Volume stocké en bits de f32 (partagé avec le callback).
     volume_bits: Arc<AtomicU32>,
@@ -175,135 +313,65 @@ impl AudioOutput {
     /// périphérique : c'est à l'appelant de convertir ses échantillons à ce
     /// format (sinon la lecture serait à la mauvaise vitesse).
     pub fn new(wanted: Option<&str>, canaux: Option<u16>) -> Result<Self, String> {
-        let host = cpal::default_host();
-        let device = match wanted.filter(|n| !n.is_empty()) {
-            Some(name) => match find_output_device(&host, name) {
-                Some(device) => {
-                    tracing::info!("Périphérique audio demandé retenu: {}", name);
-                    device
-                }
-                None => {
-                    tracing::warn!(
-                        "Périphérique audio « {} » introuvable — retour au périphérique par défaut",
-                        name
-                    );
-                    host.default_output_device()
-                        .ok_or_else(|| "Aucun périphérique de sortie audio".to_string())?
-                }
-            },
-            None => host
-                .default_output_device()
-                .ok_or_else(|| "Aucun périphérique de sortie audio".to_string())?,
-        };
-        let defaut = device
-            .default_output_config()
-            .map_err(|e| format!("Config audio par défaut indisponible: {}", e))?;
-        // Disposition des haut-parleurs demandée : on ouvre la sortie avec CE nombre de canaux, à
-        // condition que le périphérique l'accepte ; sinon on garde celui qu'il annonce (le moteur
-        // mixe alors vers lui) et on le dit.
-        let supported = match canaux {
-            Some(n) if n != defaut.channels() => match config_avec_canaux(&device, &defaut, n) {
-                Some(c) => c,
-                None => {
-                    tracing::warn!(
-                        "La sortie n'accepte pas {} canaux — {} canaux conservés (mixage vers eux)",
-                        n,
-                        defaut.channels()
-                    );
-                    defaut
-                }
-            },
-            _ => defaut,
-        };
-        let config: cpal::StreamConfig = supported.config();
-
-        tracing::info!(
-            "Sortie audio: {} — {} Hz, {} canaux ({:?})",
-            device.name().unwrap_or_else(|_| "?".into()),
-            config.sample_rate.0,
-            config.channels,
-            supported.sample_format()
-        );
-
         let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(MAX_SAMPLES)));
         let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let playing = Arc::new(AtomicBool::new(false));
         let compteurs = Arc::new(Compteurs::default());
         let origin = std::time::Instant::now();
-        let orig_cb = origin;
+        let partage = Partage {
+            ring: Arc::clone(&ring),
+            volume_bits: Arc::clone(&volume_bits),
+            playing: Arc::clone(&playing),
+            compteurs: Arc::clone(&compteurs),
+            origin,
+        };
+        let wanted = wanted.map(str::to_string);
 
-        let ring_cb = Arc::clone(&ring);
-        let vol_cb = Arc::clone(&volume_bits);
-        let play_cb = Arc::clone(&playing);
-        let compt_cb = Arc::clone(&compteurs);
-        let err_fn = |e| tracing::error!("Erreur flux audio: {}", e);
-
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => device
-                .build_output_stream(
-                    &config,
-                    move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                        fill_output(
-                            data,
-                            &ring_cb,
-                            &vol_cb,
-                            &play_cb,
-                            &compt_cb,
-                            retard_peripherique(info),
-                            orig_cb,
-                        );
-                    },
-                    err_fn,
-                    None,
-                )
-                .map_err(|e| format!("Création flux audio (f32) impossible: {}", e))?,
-            cpal::SampleFormat::I16 => device
-                .build_output_stream(
-                    &config,
-                    move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
-                        let retard = retard_peripherique(info);
-                        let mut tmp = vec![0.0f32; data.len()];
-                        fill_output(
-                            &mut tmp,
-                            &ring_cb,
-                            &vol_cb,
-                            &play_cb,
-                            &compt_cb,
-                            retard,
-                            orig_cb,
-                        );
-                        for (o, s) in data.iter_mut().zip(tmp.iter()) {
-                            *o = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
-                .map_err(|e| format!("Création flux audio (i16) impossible: {}", e))?,
-            other => {
-                return Err(format!("Format d'échantillon audio non géré: {:?}", other));
+        // Le fil crée le flux, rend le format obtenu (ou l'erreur), puis garde le flux vivant
+        // jusqu'à ce que l'émetteur d'arrêt disparaisse (`Drop`).
+        let (tx_format, rx_format) = std::sync::mpsc::sync_channel::<Result<(u32, u16), String>>(1);
+        let (tx_arret, rx_arret) = std::sync::mpsc::channel::<()>();
+        let fil = std::thread::Builder::new()
+            .name("rmplayer-audio".into())
+            .spawn(move || match ouvrir_flux(wanted.as_deref(), canaux, partage) {
+                Ok((stream, taux, nb_canaux)) => {
+                    let _ = tx_format.send(Ok((taux, nb_canaux)));
+                    // Bloque jusqu'à l'arrêt : `recv` échoue quand l'émetteur est détruit.
+                    let _ = rx_arret.recv();
+                    drop(stream);
+                }
+                Err(e) => {
+                    let _ = tx_format.send(Err(e));
+                }
+            })
+            .map_err(|e| format!("Fil audio impossible à créer: {}", e))?;
+        let (sample_rate, channels) = match rx_format.recv() {
+            Ok(Ok(format)) => format,
+            Ok(Err(e)) => {
+                let _ = fil.join();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = fil.join();
+                return Err("Le fil audio s'est arrêté avant d'ouvrir le flux".to_string());
             }
         };
 
-        stream
-            .play()
-            .map_err(|e| format!("Démarrage flux audio impossible: {}", e))?;
-
         // Capacité par défaut exprimée en millisecondes, à partir de la constante
         // d'échantillons : une seule source de vérité, et le même plafond mémoire.
-        let capacite_defaut = (MAX_SAMPLES as u64 * 1000)
-            / (config.sample_rate.0 as u64 * config.channels.max(1) as u64);
+        let capacite_defaut =
+            (MAX_SAMPLES as u64 * 1000) / (sample_rate as u64 * channels.max(1) as u64);
 
         Ok(Self {
-            _stream: stream,
+            fil_flux: Some(FilFlux { arret: tx_arret, fil }),
             ring,
             volume_bits,
             playing,
             compteurs,
             origin,
             ancrage: Mutex::new(Ancrage::default()),
-            sample_rate: config.sample_rate.0,
-            channels: config.channels,
+            sample_rate,
+            channels,
             capacite_ms: Arc::new(AtomicU64::new(capacite_defaut)),
         })
     }
@@ -464,6 +532,19 @@ impl AudioOutput {
     /// callback émettant du silence lorsque la lecture est inactive.
     pub fn set_playing(&self, playing: bool) {
         self.playing.store(playing, Ordering::Relaxed);
+    }
+}
+
+impl Drop for AudioOutput {
+    /// Arrête le fil du flux et l'attend : le flux est libéré dans le fil qui l'a créé, et la
+    /// sortie audio n'existe plus quand `drop` rend la main (une nouvelle sortie peut s'ouvrir).
+    fn drop(&mut self) {
+        if let Some(FilFlux { arret, fil }) = self.fil_flux.take() {
+            drop(arret);
+            if fil.join().is_err() {
+                tracing::error!("Le fil audio s'est terminé par une panique");
+            }
+        }
     }
 }
 

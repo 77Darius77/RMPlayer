@@ -525,6 +525,10 @@ const MAX_QUEUE_BYTES: usize = 48 * 1024 * 1024;
 /// de l'image (chaque image en attente occupe un cadre RGBA à la taille
 /// d'affichage : 8 Mo en 1080p).
 const MAX_PENDING_VIDEO: usize = 24;
+/// Images décodées d'avance par le fil de décodage (`pump_video_step`). Trois suffisent à
+/// absorber un paquet lent sans que l'interface manque d'image, et bornent la mémoire (une image
+/// RGBA pèse 8 Mo en 1080p, 33 Mo en 4K).
+pub const IMAGES_PRETES_MAX: usize = 3;
 /// Avance média maximale (ms) de l'image décodée sur l'image **affichée**.
 /// Mesurée sur la position affichée et non sur l'horloge : quand l'horloge audio
 /// se bloque, c'est précisément le moment où il faut continuer à alimenter le
@@ -743,6 +747,17 @@ pub struct VideoPlayer {
     /// le repère dessiné par l'interface montre ce qui sera réellement conservé.
     crop_apercu: bool,
 }
+
+// Sûreté : `VideoPlayer` n'est pas `Send` à cause de ses pointeurs FFmpeg bruts (contextes de
+// format, de codec, de mise à l'échelle, graphes de filtres, paquets en attente, périphérique
+// matériel). Ces objets n'ont pas d'affinité de fil : FFmpeg demande seulement qu'un même
+// contexte ne soit jamais utilisé par deux fils EN MÊME TEMPS. C'est garanti ici : le lecteur vit
+// dans un `Mutex` (`decodage::PlayerPartage`) et n'est touché que sous ce verrou, par un seul fil à
+// la fois (l'interface ou le fil `rmplayer-decodage`) ; aucun de ces pointeurs n'est copié hors
+// du lecteur. Les autres champs sont `Send` — vérifié à la compilation, champ par champ, avant
+// d'écrire cette ligne (sortie audio comprise : son flux cpal, lui non `Send`, vit dans son
+// propre fil, voir `audio::AudioOutput`).
+unsafe impl Send for VideoPlayer {}
 
 impl VideoPlayer {
     pub fn new(config: crate::config::Config) -> Self {
@@ -2887,6 +2902,95 @@ impl VideoPlayer {
         }
 
         None
+    }
+
+    /// Un pas du fil de décodage (`decodage.rs`) : décode **au plus un paquet** vidéo et range les
+    /// images obtenues dans `pending_video`, où l'interface les prend à leur heure
+    /// (`pump_video_ready`). C'est `pump_video_frame` découpé en pas courts : le fil relâche le
+    /// verrou du lecteur entre deux pas, si bien qu'un saut ou une image 4K ne fige plus
+    /// l'interface (l'ancienne boucle pouvait lire jusqu'à 512 paquets d'affilée sur le fil UI).
+    ///
+    /// Renvoie vrai si un travail a été fait (il peut en rester), faux s'il n'y a rien à faire pour
+    /// l'instant (file pleine, attente de l'affichage des dernières images, coupure réseau, arrêt).
+    /// `pump_video_frame` reste le chemin de `dump_frame_at` et des bancs sans fenêtre.
+    pub fn pump_video_step(&mut self) -> bool {
+        if self.state != PlayerState::Playing && self.state != PlayerState::Paused {
+            return false;
+        }
+        if self.format_context.is_none() || self.flux_en_panne() {
+            return false;
+        }
+        if self.pending_video.len() >= IMAGES_PRETES_MAX {
+            return false;
+        }
+        let travail = if let Some(pkt) = self.queued_video_packets.pop_front() {
+            // Paquets lus d'avance pour le tampon audio : décodés AVANT toute nouvelle lecture.
+            unsafe {
+                self.queue_octets = self.queue_octets.saturating_sub((*pkt).size.max(0) as usize);
+            }
+            self.decode_video_packet(pkt);
+            let mut p = pkt;
+            unsafe { av_packet_free(&mut p) };
+            true
+        } else if self.eof {
+            if let Some(f) = self.drain_video_decoder() {
+                self.pending_video.push_back(f);
+                true
+            } else if !self.pending_video.is_empty() {
+                // Les dernières images n'ont pas encore été affichées : la fin attend l'interface.
+                false
+            } else if self.loop_enabled && !self.playlist.is_empty() {
+                let path = self.playlist[self.playlist_index % self.playlist.len()].clone();
+                let _ = self.load_file(path);
+                true
+            } else {
+                tracing::info!("Fin du média ({} ms)", self.current_position_ms);
+                self.state = PlayerState::Stopped;
+                self.sync_audio_state();
+                false
+            }
+        } else {
+            // Faux sans fin de flux = coupure réseau : on rend la main, la reconnexion est tentée
+            // par `service_network` (dans `tick_audio`). En fin de flux, le pas suivant purge.
+            self.read_packet_into_decoder(ReadMode::Frame) || self.eof
+        };
+        self.ecarter_images_avant_cible();
+        travail
+    }
+
+    /// Après un saut, jette tout de suite les images antérieures à la cible : sinon elles
+    /// rempliraient la file d'images prêtes et le décodage attendrait que l'interface les jette
+    /// une à une (au rythme de l'écran), ce qui allongerait chaque saut.
+    fn ecarter_images_avant_cible(&mut self) {
+        while self.seek_target_ms.is_some() {
+            let Some(pts) = self.pending_video.front().map(|f| f.pts_ms) else { break };
+            if self.accept_pts(pts) {
+                break; // cible atteinte : `accept_pts` l'a levée, l'image reste
+            }
+            self.pending_video.pop_front();
+        }
+    }
+
+    /// Côté interface : la prochaine image **déjà décodée** et affichable, sans jamais décoder
+    /// (le décodage est l'affaire du fil `rmplayer-decodage`). `None` si aucune n'est prête.
+    /// Les contrôles d'affichage sont ceux de `pump_video_frame` (cible d'un saut, boucle A-B,
+    /// limite de fréquence) et la position courante devient celle de l'image rendue.
+    pub fn pump_video_ready(&mut self) -> Option<VideoFrame> {
+        if self.state != PlayerState::Playing && self.state != PlayerState::Paused {
+            return None;
+        }
+        while let Some(frame) = self.pending_video.pop_front() {
+            if self.accept_pts(frame.pts_ms) && self.accept_for_display(frame.pts_ms) {
+                self.current_position_ms = frame.pts_ms;
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    /// Nombre d'images décodées en attente d'affichage.
+    pub fn images_pretes(&self) -> usize {
+        self.pending_video.len()
     }
 
     /// Range un paquet vidéo en attente de décodage (copie par comptage de
@@ -8249,3 +8353,4 @@ mod tests_langues {
         assert!(choisir_piste_langues(&[], &langues(&["fre"])).is_none());
     }
 }
+

@@ -56,7 +56,9 @@ fn touche_active_pendant_saisie(touche: egui::Key) -> bool {
 }
 
 pub struct App {
-    pub player: VideoPlayer,
+    /// Le lecteur, partagé avec le fil de décodage : verrou tenu pendant un tour d'`update()`
+    /// (voir `decodage.rs`) ; `self.player.xxx()` reste valable grâce à `Deref`.
+    pub player: crate::decodage::PlayerPartage,
     renderer: VideoRenderer,
     pub config: Config,
     pub(crate) show_settings: bool,
@@ -114,6 +116,8 @@ pub struct App {
     /// PTS de la dernière frame affichée (pour la cadence)
     last_frame_pts_ms: u64,
     frame_counter: u64,
+    /// Durée des tours d'interface (journal de mesure, voir `MesureTours`).
+    mesure_tours: MesureTours,
     /// Texture GPU de la vidéo (réutilisée au lieu d'être recréée chaque frame)
     video_texture: Option<egui::TextureHandle>,
     /// Table des raccourcis effective (défauts + personnalisation).
@@ -832,7 +836,7 @@ impl App {
         }
 
         Self {
-            player,
+            player: crate::decodage::Partage::new(player),
             renderer: VideoRenderer::new(),
             config,
             show_settings: false,
@@ -864,6 +868,7 @@ impl App {
             show_shortcuts: false,
             status_timer: 0.0,
             last_frame_pts_ms: 0,
+            mesure_tours: MesureTours::new(),
             frame_counter: 0,
             video_texture: None,
             raccourcis,
@@ -3192,7 +3197,48 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let debut = std::time::Instant::now();
+        // Le lecteur est à nous pour tout le tour ; le fil de décodage travaille entre deux tours.
+        self.player.prendre();
+        if !self.player.fil_demarre() {
+            self.player.demarrer_decodage(ctx.clone());
+        }
+        self.update_tour(ctx, frame);
+        self.player.rendre();
+        self.mesure_tours.noter(debut.elapsed());
+    }
+}
+
+/// Durée des tours d'interface : une ligne de journal par seconde (niveau debug) avec le tour le
+/// plus long. C'est la mesure du gel de l'interface (un décodage long sur le fil UI se voit ici).
+struct MesureTours {
+    depuis: std::time::Instant,
+    max: std::time::Duration,
+    tours: u32,
+}
+
+impl MesureTours {
+    fn new() -> Self {
+        Self { depuis: std::time::Instant::now(), max: std::time::Duration::ZERO, tours: 0 }
+    }
+
+    fn noter(&mut self, duree: std::time::Duration) {
+        self.max = self.max.max(duree);
+        self.tours += 1;
+        if self.depuis.elapsed() >= std::time::Duration::from_secs(1) {
+            tracing::debug!(
+                "Tours d'interface : max {:.1} ms sur {} tours",
+                self.max.as_secs_f64() * 1000.0,
+                self.tours
+            );
+            *self = Self::new();
+        }
+    }
+}
+
+impl App {
+    fn update_tour(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Demande de plein écran différée : `--fullscreen` arrive trop tôt pour
         // pouvoir envoyer une commande au viewport, et la sortie du plein écran doit
         // être confirmée au gestionnaire de fenêtres (elle ne l'était pas : Échap
@@ -3275,20 +3321,24 @@ impl eframe::App for App {
         // après un saut** (`pending_immediate` : barre de progression, ±5 s, signet, chapitre,
         // MPRIS, pas à pas). Sans cela le saut changeait la position mais l'écran gardait l'ancienne
         // image, et les répliques intégrées n'étaient pas relues (piège 122).
+        //
+        // **Le décodage n'est plus fait ici** : le fil `rmplayer-decodage` (`decodage.rs`) entretient
+        // l'audio (`tick_audio`) et décode un paquet à la fois entre deux tours d'interface. Ce bloc
+        // ne fait que prendre une image déjà décodée quand elle est due (`pump_video_ready`) ; si
+        // aucune n'est prête, l'image affichée reste en place et l'on réessaie au tour suivant.
         let etat = self.player.state();
         let en_lecture = etat == PlayerState::Playing;
         if en_lecture || (etat == PlayerState::Paused && self.pending_immediate) {
-            // Alimente le tampon audio et surveille l'horloge (carte son maître)
-            // AVANT de décider si une image est due : sans cela, l'horloge audio
-            // pourrait s'arrêter faute de données et figerait l'image avec elle.
-            if en_lecture {
-                self.player.tick_audio();
-            }
             let due = self.pending_immediate
                 || (en_lecture && self.player.next_frame_delay(self.last_frame_pts_ms).is_none());
             if due {
                 let was_immediate = self.pending_immediate;
-                if let Some(f) = self.player.pump_video_frame() {
+                if let Some(f) = self.player.pump_video_ready() {
+                    // Une place se libère dans la file : le fil peut décoder la suivante.
+                    self.player.reveiller();
+                    // Image attendue reçue (saut, chargement) : la suivante reprend la cadence.
+                    // Tant qu'aucune n'est prête, la demande reste posée (tour suivant).
+                    self.pending_immediate = false;
                     let dims = (f.width, f.height);
                     let pts = f.pts_ms;
                     // Après un load/seek, on recale l'horloge sur la 1re frame réelle
@@ -3314,9 +3364,12 @@ impl eframe::App for App {
                         );
                     }
                 }
-                self.pending_immediate = false;
             }
         }
+        // En pause, le fil ne décode que sur demande : une image après un saut (piège 122). Il
+        // demande lui-même le redessin quand elle est prête (egui est passif en pause).
+        self.player
+            .demander_image(etat == PlayerState::Paused && self.pending_immediate);
 
         if !self.dbg_police {
             self.dbg_police = true;

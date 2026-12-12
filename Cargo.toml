@@ -45,6 +45,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "webp"
 # sur Wayland, la fonction se contente d'échouer proprement.
 x11rb = { version = "0.13", default-features = false, features = ["allow-unsafe-code"] }
 
+# Verrou du lecteur partagé entre l'interface et le fil de décodage (`src/decodage.rs`) :
+# `arc_lock` donne un verrou tenu sans durée de vie (gardé d'un bout à l'autre d'un tour
+# d'interface) et `unlock_fair` cède la main au fil qui attend. Déjà présent via egui/winit.
+parking_lot = { version = "0.12", features = ["arc_lock"] }
+
 # Logging
 tracing = "0.1"
 libc = "0.2"

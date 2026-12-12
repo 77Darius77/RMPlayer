@@ -18,6 +18,7 @@ mod migration;
 mod mpris;
 mod crash;
 mod dvd;
+mod decodage;
 mod player;
 mod pistes;
 mod positions;
