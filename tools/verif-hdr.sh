@@ -555,7 +555,10 @@ if command -v Xvfb >/dev/null; then
         nom="${cas%%:*}"; clip="${cas#*:}"
         [ -s "$clip" ] || continue
         joue "$clip" "$BASE/cfg/lecture-$nom.log"
-        refus=$(nettoye "$BASE/cfg/lecture-$nom.log" | grep -c "Étage HDR refusé")
+        # Refus comptés pour UNE ouverture du média : un clip court peut finir dans les 5 s, et la
+        # lecture continue le rouvre (nouvelle ouverture, nouveau refus légitime, journalisé une
+        # fois lui aussi). Constaté le 2026-12-12 quand la conversion est devenue plus rapide.
+        refus=$(nettoye "$BASE/cfg/lecture-$nom.log" | sed '/Fin du média/q' | grep -c "Étage HDR refusé")
         if [ "$refus" -ge 1 ] && [ "$refus" -le 1 ]; then
             ok "lecture réelle ($nom, autre filtre actif) : le refus de l'étage est journalisé une seule fois"
         elif [ "$refus" -eq 0 ]; then

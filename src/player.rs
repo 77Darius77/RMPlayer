@@ -282,6 +282,8 @@ struct VideoStream {
     /// Matrice (`SWS_CS_*`) et plage source (0 limitée, 1 complète) du contexte swscale courant.
     scale_coef: i32,
     scale_plage: i32,
+    /// `SWS_ACCURATE_RND` dans le contexte swscale courant (voir `arrondi_precis`).
+    scale_precis: bool,
     /// Décodage matériel DEMANDÉ pour ce flux (décodeur ouvert avec le périphérique
     /// VA-API) — ce n'est pas encore une preuve d'usage.
     hw_requested: bool,
@@ -2524,6 +2526,7 @@ impl VideoPlayer {
                         scale_dst_height: 0,
                         scale_coef: -1,
                         scale_plage: -1,
+                        scale_precis: false,
                         hw_requested,
                         hw_active: false,
                         hw_fallback_logged: false,
@@ -6787,9 +6790,35 @@ fn av_error_text(code: c_int) -> String {
     format!("code {}", code)
 }
 
-/// Traduit la méthode de mise à l'échelle choisie en options libswscale.
-/// `SWS_ACCURATE_RND` évite les arrondis grossiers des rééchantillonnages forts.
-fn scaling_flags(method: &crate::config::ScalingMethod) -> c_int {
+/// Faut-il `SWS_ACCURATE_RND` pour cette conversion ?
+///
+/// **Oui si la taille change** : il évite les arrondis grossiers des rééchantillonnages forts.
+/// **Oui si un étage HDR ou de tramage tourne** (`libplacebo`, `zscale` dans la chaîne) : la
+/// conversion rapide ajoute ±1 niveau d'arrondi sur un dégradé 8 bits et défait en partie le
+/// tramage (mesuré, `verif-hdr` §7 : sauts sans tramage 9,8 → 13,8 %).
+/// **Oui si la source a plus de 8 bits** (10 bits SDR sans étage) : la conversion précise réduit
+/// la profondeur avec moins de marches (mesuré, `verif-hdr` §7 sans tramage : 9,8 % de sauts
+/// contre 13,8 % en conversion rapide).
+/// **Non sinon** : sans changement de taille, il coûte un facteur 10, car il désactive les
+/// conversions SIMD de swscale (mesuré, `docs/ETUDE-RENDU-YUV.md` §3 et §5 : 4K natif
+/// 47 → 24 ms/image en VA-API, 1080p 19 → 5,5 ms), pour un écart moyen < 1/255.
+fn arrondi_precis(meme_taille: bool, filtres: &str, bits_source: u8) -> bool {
+    !meme_taille || bits_source > 8 || filtres.contains("libplacebo") || filtres.contains("zscale")
+}
+
+/// Profondeur (bits) de la première composante d'un format de pixels ; 8 si inconnu.
+unsafe fn bits_du_format(format: AVPixelFormat) -> u8 {
+    let desc = av_pix_fmt_desc_get(format);
+    if desc.is_null() {
+        8
+    } else {
+        (*desc).comp[0].depth as u8
+    }
+}
+
+/// Traduit la méthode de mise à l'échelle choisie en options libswscale (`precis` : voir
+/// `arrondi_precis`).
+fn scaling_flags(method: &crate::config::ScalingMethod, precis: bool) -> c_int {
     use crate::config::ScalingMethod::*;
     let flags = match method {
         NearestNeighbor => SWS_POINT,
@@ -6798,7 +6827,11 @@ fn scaling_flags(method: &crate::config::ScalingMethod) -> c_int {
         Lanczos => SWS_LANCZOS,
         Area => SWS_AREA,
     };
-    flags | SWS_ACCURATE_RND
+    if precis {
+        flags | SWS_ACCURATE_RND
+    } else {
+        flags
+    }
 }
 
 /// Redirige un message de journal FFmpeg vers `tracing`.
@@ -7489,6 +7522,8 @@ unsafe fn scale_frame_to_rgba(
     // (185,34,40)).
     let (coef, plage_src) = couleur_effective(frame, source, couleur);
 
+    let precis = arrondi_precis(width == dw && height == dh, filters_description, bits_du_format(src_format));
+
     // Le format d'entrée peut changer en cours de flux (ou être NV12 après un
     // rapatriement matériel) et la taille d'affichage varie avec la fenêtre :
     // dans ce cas le contexte swscale est reconstruit.
@@ -7500,7 +7535,8 @@ unsafe fn scale_frame_to_rgba(
             || vs.scale_dst_width != dw
             || vs.scale_dst_height != dh
             || vs.scale_coef != coef
-            || vs.scale_plage != plage_src)
+            || vs.scale_plage != plage_src
+            || vs.scale_precis != precis)
     {
         sws_freeContext(vs.scale_context);
         vs.scale_context = std::ptr::null_mut();
@@ -7514,7 +7550,7 @@ unsafe fn scale_frame_to_rgba(
             dw,
             dh,
             AVPixelFormat::AV_PIX_FMT_RGBA,
-            scaling_flags(method),
+            scaling_flags(method, precis),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null(),
@@ -7531,6 +7567,7 @@ unsafe fn scale_frame_to_rgba(
         );
         vs.scale_coef = coef;
         vs.scale_plage = plage_src;
+        vs.scale_precis = precis;
         vs.scale_format = src_format;
         vs.scale_method = method.clone();
         vs.scale_src_width = width;
@@ -7912,6 +7949,50 @@ fn nom_dvd(reference: &crate::dvd::Reference, titre: usize) -> String {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| reference.emplacement.display().to_string());
     format!("DVD — {nom} — titre {titre}")
+}
+
+#[cfg(test)]
+mod tests_echelle {
+    use super::*;
+    use crate::config::ScalingMethod;
+
+    #[test]
+    fn accurate_rnd_seulement_si_redimensionnement_ou_hdr() {
+        // Simple conversion de couleur : arrondi rapide.
+        assert!(!arrondi_precis(true, "", 8));
+        assert!(!arrondi_precis(true, "eq=brightness=0.100:contrast=1.000,hue=h=10.00", 8));
+        // Redimensionnement : arrondi précis, avec ou sans filtre.
+        assert!(arrondi_precis(false, "", 8));
+        assert!(arrondi_precis(false, "eq=brightness=0.100", 8));
+        // Étage HDR / tramage, GPU ou CPU, même sans redimensionnement.
+        assert!(arrondi_precis(true, "libplacebo=tonemapping=bt.2390:format=yuv420p:dithering=blue", 8));
+        assert!(arrondi_precis(true, "zscale=t=linear,format=gbrpf32le,tonemap=hable,zscale=t=bt709", 8));
+        // Source 10 bits sans étage : arrondi précis (moins de marches en 8 bits).
+        assert!(arrondi_precis(true, "", 10));
+    }
+
+    #[test]
+    fn profondeur_des_formats() {
+        unsafe {
+            assert_eq!(bits_du_format(AVPixelFormat::AV_PIX_FMT_NV12), 8);
+            assert_eq!(bits_du_format(AVPixelFormat::AV_PIX_FMT_YUV420P), 8);
+            assert_eq!(bits_du_format(AVPixelFormat::AV_PIX_FMT_YUV420P10LE), 10);
+            assert_eq!(bits_du_format(AVPixelFormat::AV_PIX_FMT_P010LE), 10);
+        }
+    }
+
+    #[test]
+    fn la_methode_choisie_reste_appliquee() {
+        for m in [ScalingMethod::Lanczos, ScalingMethod::Bilinear, ScalingMethod::Bicubic,
+                  ScalingMethod::NearestNeighbor, ScalingMethod::Area] {
+            let meme = scaling_flags(&m, false);
+            let redim = scaling_flags(&m, true);
+            assert_eq!(meme & SWS_ACCURATE_RND, 0, "{m:?} sans redimensionnement");
+            assert_ne!(redim & SWS_ACCURATE_RND, 0, "{m:?} avec redimensionnement");
+            assert_eq!(redim & !SWS_ACCURATE_RND, meme, "la méthode choisie reste appliquée");
+        }
+        assert_ne!(scaling_flags(&ScalingMethod::Lanczos, false) & SWS_LANCZOS, 0);
+    }
 }
 
 #[cfg(test)]

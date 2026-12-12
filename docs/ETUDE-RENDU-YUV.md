@@ -106,9 +106,26 @@ le HDR reste bloqué par winit, pas par l'affichage.
 
 **Recommandation : rester en glow, procéder par étapes, la première ne touchant pas l'affichage.**
 
-0. **Retirer `SWS_ACCURATE_RND` quand la taille ne change pas** (et le mesurer en réduction).
-   Vérifier : `--bench` 1080p/4K avant/après ; `verif-couleur`, `verif-filtres`, `verif-capture`
-   (écart de pixels ≤ 1 niveau). Gain attendu : 4K natif 47 → ~14 ms/image.
+0. **Retirer `SWS_ACCURATE_RND` quand la taille ne change pas — FAIT (2026-12-13).**
+   `arrondi_precis()` (`src/player.rs`) garde le drapeau dans trois cas : **redimensionnement**
+   (qualité de la méthode choisie, Lanczos etc., inchangée : image identique au bit près),
+   **étage HDR ou tramage** (`libplacebo`, `zscale` dans la chaîne) et **source de plus de 8 bits**.
+   Sans ces deux exceptions, `verif-hdr` §7 échouait : la conversion rapide ajoute ±1 niveau
+   d'arrondi et la part de sauts du dégradé non tramé montait de 9,8 à 13,8 % (le rapport
+   tramé/non tramé tombait à 2,75 pour un seuil de 3). Le drapeau fait partie de la signature du
+   contexte swscale (`scale_precis`) : il est recréé quand on passe d'un cas à l'autre.
+   - **Mesure** (`--bench 150 --bench-taille 0x0`, minimum de 3 passes, contre `04d39b6`) :
+     1080p natif VA-API 11,4 → **5,5 ms/image**, logiciel 12,0 → **3,6** ; 4K natif VA-API
+     47,0 → **23,0** (21 → 43 i/s, au-dessus des 24 i/s du film), logiciel 57,4 → **10,0**.
+   - **Écart de pixels** (`--dump-frame 5000`, même image) : VA-API (NV12) moyenne 0,07 à
+     0,39/255 par canal, maximum 10 ; logiciel (yuv420p) moyenne 0,5 à 0,7/255, maximum 97 sur les
+     bords colorés nets, où la nouvelle image est **plus proche** de l'original (mire 4K : écart
+     maximal à la source 98 → 55). yuv444p et cas redimensionnés : identiques. Invisible en moyenne
+     (< 2/255).
+   - **Bancs** : `verif-hdr` 36/36, `verif-capture` 9/9, `verif-filtres` 20/20,
+     `verif-saut-pause` 5/5, `verif-fenetre` 9/9. `verif-hdr` §12c compte désormais les refus
+     **par ouverture du média** : le clip 4K de 2 s finissait dans les 5 s du banc et la lecture
+     continue le rouvrait (second refus, légitime). Aucun seuil n'a été baissé.
 1. **Chemin YUV 8 bits (NV12 et YUV420P) en glow** : la file transporte les plans au lieu du RGBA ;
    un FBO converti par shader est enregistré par `register_native_texture` ; tout autre format
    (RGB, shaders de pixels) garde le chemin actuel. Bancs à ajouter : `verif-rendu-yuv` (mire de
