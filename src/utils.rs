@@ -46,16 +46,29 @@ pub const TYPES_MIME: &[&str] = &[
     "application/x-matroska",
 ];
 
+/// Extensions vidéo reconnues, **une seule liste** pour tout le lecteur : fenêtres
+/// d'ouverture, glisser-déposer et ouverture de dossier. Avant, les fenêtres
+/// d'ouverture n'en proposaient que 7 (ni `ts`, ni `m2ts`, ni `mpg`…).
+pub const EXTENSIONS_VIDEO: &[&str] = &[
+    "mp4", "m4v", "mkv", "webm", "avi", "mov", "wmv", "asf", "flv", "f4v",
+    "3gp", "3g2", "ogv", "ogm", "ts", "mts", "m2ts", "m2v", "mpg", "mpeg",
+    "mpe", "vob", "mxf", "divx", "rm", "rmvb",
+];
+
+/// Motifs du filtre « Vidéos » des fenêtres d'ouverture : minuscules **et**
+/// majuscules, car le portail de fichiers compare les extensions à la casse près
+/// (`FILM.MKV` n'apparaîtrait pas sinon).
+pub fn filtre_extensions_video() -> Vec<String> {
+    EXTENSIONS_VIDEO
+        .iter()
+        .flat_map(|e| [e.to_string(), e.to_uppercase()])
+        .collect()
+}
+
 pub fn is_video_file(path: &Path) -> bool {
-    let extensions = [
-        "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", 
-        "m4v", "3gp", "ogv", "ts", "mts", "m2ts",
-        "divx", "vob", "rm", "rmvb",
-    ];
-    
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|ext| extensions.contains(&ext.to_lowercase().as_str()))
+        .map(|ext| EXTENSIONS_VIDEO.contains(&ext.to_lowercase().as_str()))
         .unwrap_or(false)
 }
 

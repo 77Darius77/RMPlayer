@@ -13,6 +13,9 @@ ffmpeg-sys-next = { version = "7.1", features = ["avcodec", "avformat", "avfilte
 egui = "0.33"
 eframe = { version = "0.33", features = ["default_fonts", "wayland", "x11"] }
 egui_extras = { version = "0.33", features = ["image"] }
+# Icônes de l'interface (police Phosphor, MIT) : trait et taille uniformes, à la
+# place des émojis monochromes d'egui qui faisaient « prototype ».
+egui-phosphor = "0.11"
 
 # MPRIS (touches média du bureau) : le bureau n'écoute que D-Bus. `blocking-api`
 # évite d'installer un exécuteur asynchrone dans le projet : le serveur vit dans

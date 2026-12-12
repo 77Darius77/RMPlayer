@@ -146,6 +146,9 @@ pub struct App {
     /// rectangle, texture). Une composition PGS n'est téléversée qu'une fois.
     bitmap_textures: Vec<(u64, usize, egui::TextureHandle)>,
     dbg_police: bool,
+    /// Thème déjà posé dans egui : (thème externe, sombre). `set_visuals` n'est
+    /// rappelé que si cette clé change, et plus à chaque image.
+    theme_applique: Option<(String, bool)>,
     /// Gestionnaire de sous-titres (fichiers externes ASS/SSA/SRT)
     subtitles: SubtitleManager,
     /// Mode plein écran courant (masque l'interface)
@@ -240,6 +243,7 @@ pub fn installer_police_de_secours(ctx: &egui::Context) {
         "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
     ];
     let mut polices = egui::FontDefinitions::default();
+    ajouter_icones(&mut polices);
     let mut chargee = None;
     for chemin in CANDIDATES {
         if let Ok(donnees) = std::fs::read(chemin) {
@@ -255,6 +259,7 @@ pub fn installer_police_de_secours(ctx: &egui::Context) {
             "Aucune police de secours trouvée : les flèches et symboles rares \
              seront remplacés par leurs équivalents ASCII"
         );
+        ctx.set_fonts(polices);
         return;
     };
     // En dernier : les polices d'egui restent prioritaires pour le texte courant.
@@ -268,6 +273,22 @@ pub fn installer_police_de_secours(ctx: &egui::Context) {
     ctx.set_fonts(polices);
     tracing::info!("Police de secours chargée : {}", chemin);
 
+}
+
+/// Ajoute la police d'icônes **Phosphor** (variante Regular) juste après la police
+/// de texte d'egui, en proportionnel comme en chasse fixe.
+///
+/// Les icônes vivent dans la zone Unicode privée (U+E000…) : elles ne remplacent
+/// aucun caractère de texte. Dans le code, elles s'écrivent `\u{E256}` (dossier
+/// ouvert), etc. ; la table des noms est dans `egui_phosphor::regular`.
+/// À appeler avant **chaque** `set_fonts`, qui remplace l'ensemble des polices.
+fn ajouter_icones(polices: &mut egui::FontDefinitions) {
+    egui_phosphor::add_to_fonts(polices, egui_phosphor::Variant::Regular);
+    let mono = polices.families.entry(egui::FontFamily::Monospace).or_default();
+    if !mono.iter().any(|n| n == "phosphor") {
+        let rang = mono.len().min(1);
+        mono.insert(rang, "phosphor".to_owned());
+    }
 }
 
 /// Nom de famille egui de la police des sous-titres (distinct de « secours »).
@@ -314,6 +335,7 @@ pub fn resoudre_police(famille: &str) -> Option<String> {
 /// changement et non par image.
 pub fn installer_police_sous_titre(ctx: &egui::Context, font_family: &str) {
     let mut polices = egui::FontDefinitions::default();
+    ajouter_icones(&mut polices);
     // On réinstalle aussi la police de secours : `set_fonts` remplace l'ensemble.
     for chemin in [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -882,6 +904,7 @@ impl App {
             molette_accumulee: 0.0,
             bitmap_textures: Vec::new(),
             dbg_police: false,
+            theme_applique: None,
             subtitles: SubtitleManager::new(),
             fullscreen: false,
             pending_fullscreen: None,
@@ -1184,7 +1207,7 @@ impl App {
         match crate::capture::ecrire(&path, format, self.config.interface.capture_jpeg_quality, w, h, &pixels) {
             Ok(()) => {
                 tracing::info!("Capture enregistrée: {:?} ({}x{}, {:?})", path, w, h, format);
-                self.status_message = Some(format!("📸 Capture : {}", path.display()));
+                self.status_message = Some(format!("\u{E10E} Capture : {}", path.display()));
             }
             Err(e) => {
                 tracing::error!("Échec de la capture: {}", e);
@@ -1436,7 +1459,7 @@ impl App {
             // n'était jamais appliqué : impossible de terminer le réglage.
             ui.horizontal(|ui| {
                 let peut_valider = self.config.video.crop_active() && self.crop_reglage;
-                if bouton_etat(ui, peut_valider, "✔ Valider le recadrage")
+                if bouton_etat(ui, peut_valider, "\u{E182} Valider le recadrage")
                     .on_hover_text("Applique le recadrage et retire le repère (Entrée)")
                     .clicked()
                 {
@@ -1873,7 +1896,7 @@ impl App {
         let ms = self.player.current_position_ms();
         if self.signets.ajouter(&media, ms) {
             tracing::info!(target: "kinterface", "signet ajouté à {} ms", ms);
-            self.annonce(&format!("🔖 Signet ajouté à {}", crate::utils::format_time(ms)));
+            self.annonce(&format!("\u{E0EA} Signet ajouté à {}", crate::utils::format_time(ms)));
         } else {
             self.annonce("Il y a déjà un signet ici");
         }
@@ -1887,7 +1910,7 @@ impl App {
         match cible {
             Some(ms) => {
                 let _ = self.player.seek(ms);
-                self.annonce(&format!("🔖 Signet à {}", crate::utils::format_time(ms)));
+                self.annonce(&format!("\u{E0EA} Signet à {}", crate::utils::format_time(ms)));
             }
             None => self.annonce(if avant { "Aucun signet précédent" } else { "Aucun signet suivant" }),
         }
@@ -3374,11 +3397,11 @@ impl App {
         if !self.dbg_police {
             self.dbg_police = true;
             ctx.fonts_mut(|f| {
-                tracing::info!("DBG familles : {:?}", f.families());
+                tracing::debug!("Polices : familles {:?}", f.families());
                 let id_mono = egui::FontId::monospace(14.0);
                 let id_prop = egui::FontId::proportional(14.0);
-                tracing::info!(
-                    "DBG flèches monospace={:?} proportionnel={:?}",
+                tracing::debug!(
+                    "Polices : flèches en chasse fixe={:?}, en proportionnel={:?}",
                     f.has_glyphs(&id_mono, "←→↑↓●"),
                     f.has_glyphs(&id_prop, "←→↑↓●")
                 );
@@ -3387,10 +3410,23 @@ impl App {
 
         // Thème : externe s'il est choisi et lisible, sinon sombre ou clair.
         self.actualiser_theme_externe();
-        match &self.theme_externe {
-            Some((_, theme)) => ctx.set_visuals(theme.visuals()),
-            None if self.config.interface.dark_theme => ctx.set_visuals(egui::Visuals::dark()),
-            None => ctx.set_visuals(egui::Visuals::light()),
+        // Posé seulement quand il change ; et pour les deux thèmes d'egui (clair et
+        // sombre), sinon un changement du thème du système ferait revenir le style
+        // par défaut d'egui, que la réapplication à chaque image masquait jusqu'ici.
+        let cle = (
+            self.theme_externe.as_ref().map(|(n, _)| n.clone()).unwrap_or_default(),
+            self.config.interface.dark_theme,
+        );
+        if self.theme_applique.as_ref() != Some(&cle) {
+            let visuels = match &self.theme_externe {
+                Some((_, theme)) => theme.visuals(),
+                None if cle.1 => egui::Visuals::dark(),
+                None => egui::Visuals::light(),
+            };
+            ctx.set_visuals_of(egui::Theme::Dark, visuels.clone());
+            ctx.set_visuals_of(egui::Theme::Light, visuels);
+            tracing::debug!("Thème appliqué : externe « {} », sombre {}", cle.0, cle.1);
+            self.theme_applique = Some(cle);
         }
         
         // Drag & drop de fichiers — egui 0.33: files are in raw.dropped_files, not an Event variant
@@ -3892,10 +3928,10 @@ impl App {
         if !self.fullscreen && !self.ui_hidden {
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                journaliser_menu(ui.menu_button("📁 Fichier", |ui| {
-                    if bouton_menu(ui, "📂 Ouvrir...").clicked() {
+                journaliser_menu(ui.menu_button("\u{E24A} Fichier", |ui| {
+                    if bouton_menu(ui, "\u{E256} Ouvrir...").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Vidéos", &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm"])
+                            .add_filter("Vidéos", &crate::utils::filtre_extensions_video()[..])
                             .add_filter("Tous les fichiers", &["*"])
                             .pick_file()
                         {
@@ -3907,13 +3943,13 @@ impl App {
                         }
                     }
                     
-                    if bouton_menu(ui, "🌐 Ouvrir une adresse…").clicked() {
+                    if bouton_menu(ui, "\u{E288} Ouvrir une adresse…").clicked() {
                         // Le champ est édité dans une petite fenêtre : `rfd` ne fait pas
                         // de saisie de texte, et une boîte de dialogue native serait
                         // disproportionnée pour une ligne.
                         self.show_url_dialog = true;
                     }
-                    if bouton_menu(ui, "📁 Ouvrir dossier…").clicked() {
+                    if bouton_menu(ui, "\u{E24A} Ouvrir dossier…").clicked() {
                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
                             // Le dossier devient la playlist et la lecture démarre sur
                             // le premier fichier (auparavant : tous les fichiers étaient
@@ -3933,12 +3969,12 @@ impl App {
                     }
                     // DVD : un dossier (VIDEO_TS ou son parent), un fichier .ifo / .iso, ou le disque du
                     // lecteur. Le titre principal (le plus long) se lit ; les autres sont dans le menu Lecture.
-                    if bouton_menu(ui, "💿 Ouvrir un DVD (dossier)…").clicked() {
+                    if bouton_menu(ui, "\u{E564} Ouvrir un DVD (dossier)…").clicked() {
                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
                             self.ouvrir_dvd(&path);
                         }
                     }
-                    if bouton_menu(ui, "💿 Ouvrir un DVD (.ifo, .iso)…").clicked() {
+                    if bouton_menu(ui, "\u{E564} Ouvrir un DVD (.ifo, .iso)…").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("DVD-Vidéo", &["ifo", "iso", "bup", "vob"])
                             .add_filter("Tous les fichiers", &["*"])
@@ -3949,7 +3985,7 @@ impl App {
                     }
                     let lecteurs = crate::dvd::lecteurs();
                     ui.add_enabled_ui(!lecteurs.is_empty(), |ui| {
-                        if bouton_menu(ui, "💿 Lire le DVD du lecteur").clicked() {
+                        if bouton_menu(ui, "\u{E564} Lire le DVD du lecteur").clicked() {
                             if let Some(l) = lecteurs.first() {
                                 self.ouvrir_dvd(l);
                             }
@@ -3962,7 +3998,7 @@ impl App {
                     let mut a_rouvrir: Option<PathBuf> = None;
                     let mut effacer_recents = false;
                     ui.add_enabled_ui(!recents.is_empty(), |ui| {
-                        ui.menu_button("🕘 Fichiers récents", |ui| {
+                        ui.menu_button("\u{E1A0} Fichiers récents", |ui| {
                             for chemin in &recents {
                                 let nom = chemin
                                     .file_name()
@@ -3976,7 +4012,7 @@ impl App {
                                 }
                             }
                             ui.separator();
-                            if bouton_menu(ui, "🗑 Effacer la liste").clicked() {
+                            if bouton_menu(ui, "\u{E4A6} Effacer la liste").clicked() {
                                 effacer_recents = true;
                             }
                         });
@@ -3990,7 +4026,7 @@ impl App {
                     }
 
                     ui.separator();
-                    if bouton_menu(ui, "✕ Fermer").clicked() {
+                    if bouton_menu(ui, "\u{E4F6} Fermer").clicked() {
                         // Fermer, c'est fermer le lecteur : l'ancienne action ne
                         // libérait que le média et laissait la fenêtre ouverte,
                         // vide, sans rien annoncer.
@@ -3998,20 +4034,20 @@ impl App {
                     }
                 }));
                 
-                journaliser_menu(ui.menu_button("▶ Lecture", |ui| {
+                journaliser_menu(ui.menu_button("\u{E3D0} Lecture", |ui| {
                     // `⏯` n'existe dans aucune des polices disponibles (vérifié dans
                     // les tables de glyphes) : on prend le symbole de l'action à venir,
                     // qui est dessiné dans toutes.
                     let (icone, action) = if self.player.state() == PlayerState::Playing {
-                        ("⏸", "Pause")
+                        ("\u{E39E}", "Pause")
                     } else {
-                        ("▶", "Lecture")
+                        ("\u{E3D0}", "Lecture")
                     };
                     if bouton_menu(ui, format!("{} {}", icone, action)).clicked() {
                         let _ = self.player.toggle_pause();
                         tracing::info!("Menu Lecture : {}", action);
                     }
-                    if bouton_menu(ui, "⏹ Arrêter").clicked() {
+                    if bouton_menu(ui, "\u{E46C} Arrêter").clicked() {
                         let _ = self.player.stop();
                     }
                     ui.separator();
@@ -4026,7 +4062,7 @@ impl App {
                         });
                     if let Some((reference, courant, titres)) = titres_dvd {
                         let mut choisi: Option<usize> = None;
-                        let titre_menu = format!("💿 Titres du DVD ({}/{})", courant, titres.len());
+                        let titre_menu = format!("\u{E564} Titres du DVD ({}/{})", courant, titres.len());
                         let r = ui.menu_button(titre_menu.clone(), |ui| {
                             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                 for (numero, duree, chapitres) in &titres {
@@ -4074,10 +4110,10 @@ impl App {
                             .small()
                             .weak(),
                         );
-                        if bouton_menu(ui, "⏮ Chapitre précédent (Page↑)").clicked() {
+                        if bouton_menu(ui, "\u{E5A4} Chapitre précédent (Page↑)").clicked() {
                             self.player.previous_chapter();
                         }
-                        if bouton_menu(ui, "⏭ Chapitre suivant (Page↓)").clicked() {
+                        if bouton_menu(ui, "\u{E5A6} Chapitre suivant (Page↓)").clicked() {
                             self.player.next_chapter();
                         }
                         let mut cible: Option<u64> = None;
@@ -4115,8 +4151,8 @@ impl App {
                     let mut supprimer: Option<usize> = None;
                     let mut renommer: Option<usize> = None;
                     let mut ajouter = false;
-                    ui.menu_button("🔖 Signets", |ui| {
-                        if bouton_menu(ui, "➕ Ajouter à la position (Ctrl+B)").clicked() {
+                    ui.menu_button("\u{E0EA} Signets", |ui| {
+                        if bouton_menu(ui, "\u{E3D4} Ajouter à la position (Ctrl+B)").clicked() {
                             ajouter = true;
                         }
                         ui.separator();
@@ -4128,10 +4164,10 @@ impl App {
                                 if bouton_menu(ui, format!("{}  {}", crate::utils::format_time(signet.ms), signet.nom)).clicked() {
                                     aller_a = Some(signet.ms);
                                 }
-                                if bouton_menu(ui, "✎").clicked() {
+                                if bouton_menu(ui, "\u{E3B4}").clicked() {
                                     renommer = Some(i);
                                 }
-                                if bouton_menu(ui, "🗑").clicked() {
+                                if bouton_menu(ui, "\u{E4A6}").clicked() {
                                     supprimer = Some(i);
                                 }
                             });
@@ -4149,10 +4185,10 @@ impl App {
                     if let (Some(i), Some(m)) = (renommer, media_signets.as_ref()) {
                         self.ouvrir_renommage(m.clone(), i);
                     }
-                    if bouton_menu(ui, "⏭ Suivant (N)").clicked() {
+                    if bouton_menu(ui, "\u{E5A6} Suivant (N)").clicked() {
                         self.element_suivant();
                     }
-                    if bouton_menu(ui, "⏮ Précédent (P)").clicked() {
+                    if bouton_menu(ui, "\u{E5A4} Précédent (P)").clicked() {
                         self.element_precedent();
                     }
                     
@@ -4190,12 +4226,12 @@ impl App {
                         self.basculer_continue();
                     }
                     let mut melange = self.player.shuffle();
-                    if case_menu(ui, &mut melange, "🔀 Lecture aléatoire").clicked() {
+                    if case_menu(ui, &mut melange, "\u{E422} Lecture aléatoire").clicked() {
                         self.basculer_aleatoire();
                     }
                 }));
                 
-                journaliser_menu(ui.menu_button("🔊 Audio", |ui| {
+                journaliser_menu(ui.menu_button("\u{E44A} Audio", |ui| {
                     // La borne haute est le volume MAXIMAL configuré, pas 150 % en
                     // dur : le réglage des préférences ne pouvait donc pas s'appliquer
                     // tant qu'on n'avait pas dépassé 150 %.
@@ -4213,9 +4249,9 @@ impl App {
                     }
 
                     if bouton_menu(ui, if self.player.is_muted() {
-                            "🔊 Rétablir le son"
+                            "\u{E44A} Rétablir le son"
                         } else {
-                            "🔇 Couper le son"
+                            "\u{E45A} Couper le son"
                         })
                         .clicked()
                     {
@@ -4258,7 +4294,7 @@ impl App {
                     // --- Enceintes (nombre de canaux de la sortie) ---
                     let enceintes = self.config.audio.speakers;
                     let mut choix_enceintes = None;
-                    ui.menu_button(format!("🔈 Enceintes : {}", enceintes.libelle()), |ui| {
+                    ui.menu_button(format!("\u{E44C} Enceintes : {}", enceintes.libelle()), |ui| {
                         for l in crate::config::SpeakerLayout::TOUS {
                             let actif = l == enceintes;
                             let libelle = format!("{}{}", if actif { "● " } else { "   " }, l.libelle());
@@ -4334,7 +4370,7 @@ impl App {
                     }
                     // Un fichier son rangé ailleurs que près du film (.mka, .ac3, .flac…).
                     if self.player.current_path().is_some()
-                        && bouton_menu(ui, "📂 Ajouter un fichier son externe…").clicked()
+                        && bouton_menu(ui, "\u{E256} Ajouter un fichier son externe…").clicked()
                     {
                         if let Some(chemin) = rfd::FileDialog::new()
                             .add_filter("Fichiers son", crate::pistes::EXTENSIONS_AUDIO)
@@ -4346,7 +4382,7 @@ impl App {
 
                 }));
                 
-                journaliser_menu(ui.menu_button("📝 Sous-titres", |ui| {
+                journaliser_menu(ui.menu_button("\u{E1A8} Sous-titres", |ui| {
                     // Ordre : ce qui s'affiche MAINTENANT (visibilité, piste), puis ce
                     // qui vient du fichier, puis les fichiers externes, puis le
                     // chargement. L'ancien ordre commençait par une option de
@@ -4464,7 +4500,7 @@ impl App {
                                 ui.label(format!("Active : {} [{}]", name, langue));
                             }
                         }
-                        if bouton_menu(ui, "🔍 Relire les sous-titres du dossier").clicked() {
+                        if bouton_menu(ui, "\u{E30C} Relire les sous-titres du dossier").clicked() {
                             if let Some(path) = self.player.current_path().cloned() {
                                 self.player.subtitles_visible = false;
                                 self.subtitles = SubtitleManager::new();
@@ -4474,14 +4510,14 @@ impl App {
                                 self.player.subtitles_visible = true;
                             }
                         }
-                        if bouton_menu(ui, "⏭ Piste suivante").clicked() {
+                        if bouton_menu(ui, "\u{E5A6} Piste suivante").clicked() {
                             self.subtitles.next_subtitle();
                             if let Some(f) = self.subtitles.active_path() {
                                 self.memoriser_piste_choisie(crate::pistes::Choix::Externe(f));
                             }
                         }
                     }
-                    if bouton_menu(ui, "📂 Charger un fichier…").clicked() {
+                    if bouton_menu(ui, "\u{E256} Charger un fichier…").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("Sous-titres", &["srt", "ass", "ssa", "sub"])
                             .pick_file()
@@ -4495,7 +4531,7 @@ impl App {
                     }
                 }));
                 
-                journaliser_menu(ui.menu_button("📋 Playlist", |ui| {
+                journaliser_menu(ui.menu_button("\u{E2F2} Playlist", |ui| {
                     let n = self.player.playlist.len();
                     ui.label(
                         egui::RichText::new(if n == 0 {
@@ -4521,15 +4557,15 @@ impl App {
                     }
                 }));
 
-                journaliser_menu(ui.menu_button("⚙ Préférences", |ui| {
-                    if bouton_menu(ui, "🎨 Réglages… (F5)").clicked() {
+                journaliser_menu(ui.menu_button("\u{E270} Préférences", |ui| {
+                    if bouton_menu(ui, "\u{E6C8} Réglages… (F5)").clicked() {
                         self.show_settings = true;
                         tracing::info!("Fenêtre Préférences ouverte (menu)");
                     }
                     if bouton_menu(ui, if self.show_statistics {
-                            "📊 Masquer les statistiques"
+                            "\u{E150} Masquer les statistiques"
                         } else {
-                            "📊 Statistiques (I)"
+                            "\u{E150} Statistiques (I)"
                         })
                         .clicked()
                     {
@@ -4554,7 +4590,7 @@ impl App {
                             // c'est l'information la plus utile quand on saute de
                             // chapitre en chapitre, et elle n'était affichée nulle part
                             // en permanence (seulement dans l'OSD temporaire).
-                            let mut titre = format!("🎬 {}", info.filename);
+                            let mut titre = format!("\u{E8C2} {}", info.filename);
                             let chapitres = info.chapters.len();
                             if chapitres > 0 {
                                 let courant = self
@@ -4569,7 +4605,7 @@ impl App {
                             }
                             ui.label(titre);
                         } else {
-                            ui.label("🎬 RMPlayer");
+                            ui.label("\u{E8C2} RMPlayer");
                         }
                     }
                 });
@@ -4582,15 +4618,15 @@ impl App {
             if self.player.state() == PlayerState::Idle {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("🎬 RMPlayer").heading());
+                        ui.label(egui::RichText::new("\u{E8C2} RMPlayer").heading());
                         ui.label("Lecteur vidéo professionnel Linux");
                         ui.label("");
-                        ui.label("💡 Glissez-déposez un fichier vidéo ici");
+                        ui.label("\u{E05C} Glissez-déposez un fichier vidéo ici");
                         ui.label("ou utilisez le menu Fichier → Ouvrir");
                         
-                        if ui.button("📂 Ouvrir un fichier").clicked() {
+                        if ui.button("\u{E256} Ouvrir un fichier").clicked() {
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Vidéos", &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm"])
+                                .add_filter("Vidéos", &crate::utils::filtre_extensions_video()[..])
                                 .add_filter("Tous les fichiers", &["*"])
                                 .pick_file()
                             {
@@ -4734,7 +4770,7 @@ impl App {
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
-                        ui.label("🎬 Rendu vidéo — en cours...");
+                        ui.label("\u{E8C2} Rendu vidéo — en cours...");
                     });
                 }
             }
@@ -4750,18 +4786,18 @@ impl App {
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
                         let state = self.player.state();
-                        if ui.button(if state == PlayerState::Playing { "⏸" } else { "▶" }).clicked() {
+                        if ui.button(if state == PlayerState::Playing { "\u{E39E}" } else { "\u{E3D0}" }).clicked() {
                             let _ = self.player.toggle_pause();
                         }
                         
-                        if ui.button("⏹").clicked() {
+                        if ui.button("\u{E46C}").clicked() {
                             let _ = self.player.stop();
                         }
                         
-                        if ui.button("⏮").clicked() {
+                        if ui.button("\u{E5A4}").clicked() {
                             self.element_precedent();
                         }
-                        if ui.button("⏭").clicked() {
+                        if ui.button("\u{E5A6}").clicked() {
                             self.element_suivant();
                         }
                         
@@ -4928,7 +4964,7 @@ impl App {
                             self.player.set_volume(new_volume);
                         }
                         
-                        if ui.button("🔊").clicked() {
+                        if ui.button("\u{E44A}").clicked() {
                             self.player.toggle_mute();
                         }
                         
@@ -4943,7 +4979,7 @@ impl App {
                         // Bouton plein écran (même chemin que F11 / F / Échap)
                         let is_fullscreen = ctx.viewport(|vp| vp.builder.fullscreen == Some(true)) || self.fullscreen;
                         if ui
-                            .button("⛶")
+                            .button("\u{E1D0}")
                             .on_hover_text("Plein écran (F11)")
                             .clicked()
                         {
@@ -5045,7 +5081,7 @@ impl App {
                         let mut tache = egui::text::LayoutJob::default();
                         tache.append(
                             &if is_current {
-                                format!("▶ {}", nom)
+                                format!("\u{E3D0} {}", nom)
                             } else {
                                 format!("   {}", nom)
                             },
@@ -5085,7 +5121,7 @@ impl App {
                         ui.painter().text(
                             croix.rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            "✕",
+                            "\u{E4F6}",
                             egui::FontId::proportional(12.0),
                             couleur_croix,
                         );
@@ -5190,7 +5226,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let melange = self.player.shuffle();
                         if ui
-                            .selectable_label(melange, "🔀 Aléatoire")
+                            .selectable_label(melange, "\u{E422} Aléatoire")
                             .on_hover_text(
                                 "Parcourir la liste au hasard, chaque élément une fois avant un nouveau cycle (Ctrl+A)",
                             )
@@ -5200,9 +5236,9 @@ impl App {
                         }
                         let repetition = self.player.repeat();
                         let (icone, aide_rep) = match repetition {
-                            crate::config::RepeatMode::Aucune => ("🔁 Aucune", "Répétition : aucune — clic : relire le fichier (Ctrl+Maj+L)"),
-                            crate::config::RepeatMode::Fichier => ("🔂 Fichier", "Répétition : le fichier — clic : relire la playlist (Ctrl+Maj+L)"),
-                            crate::config::RepeatMode::Playlist => ("🔁 Playlist", "Répétition : la playlist — clic : aucune répétition (Ctrl+Maj+L)"),
+                            crate::config::RepeatMode::Aucune => ("\u{E3F6} Aucune", "Répétition : aucune — clic : relire le fichier (Ctrl+Maj+L)"),
+                            crate::config::RepeatMode::Fichier => ("\u{E3F8} Fichier", "Répétition : le fichier — clic : relire la playlist (Ctrl+Maj+L)"),
+                            crate::config::RepeatMode::Playlist => ("\u{E3F6} Playlist", "Répétition : la playlist — clic : aucune répétition (Ctrl+Maj+L)"),
                         };
                         if ui
                             .selectable_label(repetition != crate::config::RepeatMode::Aucune, icone)
@@ -5213,7 +5249,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button("🗑")
+                                .small_button("\u{E4A6}")
                                 .on_hover_text("Vider la playlist")
                                 .clicked()
                             {
@@ -5222,12 +5258,12 @@ impl App {
                                 let _ = self.config.save();
                             }
                             if ui
-                                .small_button("➕")
+                                .small_button("\u{E3D4}")
                                 .on_hover_text("Ajouter des fichiers à la playlist")
                                 .clicked()
                             {
                                 if let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("Vidéos", &["mp4", "mkv", "avi", "mov"])
+                                    .add_filter("Vidéos", &crate::utils::filtre_extensions_video()[..])
                                     .pick_files()
                                 {
                                     for path in paths {
@@ -5268,7 +5304,7 @@ impl App {
             let mut ouvert = true;
             let mut valider = false;
             let mut annuler = false;
-            let reponse = egui::Window::new("🔖 Renommer le signet")
+            let reponse = egui::Window::new("\u{E0EA} Renommer le signet")
                 .open(&mut ouvert)
                 .collapsible(false)
                 .resizable(false)
@@ -5286,7 +5322,7 @@ impl App {
                             valider = true;
                         }
                         ui.horizontal(|ui| {
-                            if ui.button("✔ Renommer").clicked() {
+                            if ui.button("\u{E182} Renommer").clicked() {
                                 valider = true;
                             }
                             if ui.button("Annuler").clicked() {
@@ -5309,7 +5345,7 @@ impl App {
         if self.show_url_dialog {
             let mut ouvert = self.show_url_dialog;
             let mut lancer = false;
-            let reponse = egui::Window::new("🌐 Ouvrir une adresse")
+            let reponse = egui::Window::new("\u{E288} Ouvrir une adresse")
                 .open(&mut ouvert)
                 .collapsible(false)
                 .resizable(false)
@@ -5331,7 +5367,7 @@ impl App {
                         .weak(),
                     );
                     ui.horizontal(|ui| {
-                        if ui.button("▶ Ouvrir").clicked()
+                        if ui.button("\u{E3D0} Ouvrir").clicked()
                             || (rep.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
                             lancer = true;
@@ -5381,7 +5417,7 @@ impl App {
             let detachee = self.est_detachee("statistiques");
             let retour = crate::fenetre::afficher(
                 ctx, "statistiques", "Statistiques de lecture", detachee, &mut ouvert, [420.0, 440.0], true,
-                egui::Window::new("📊 Statistiques de lecture").collapsible(true).resizable(false),
+                egui::Window::new("\u{E150} Statistiques de lecture").collapsible(true).resizable(false),
                 |ui, _detachee| {
                     if let Some(info) = self.player.media_info() {
                         ui.label(format!("Fichier: {}", info.filename));
@@ -5541,7 +5577,7 @@ impl App {
                 egui::Window::new("ℹ À propos de RMPlayer").collapsible(false).resizable(false),
                 |ui, _detachee| {
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("🎬 RMPlayer").heading());
+                        ui.label(egui::RichText::new("\u{E8C2} RMPlayer").heading());
                         ui.label("Lecteur vidéo professionnel Linux");
                         ui.label("Version 0.1.0");
                         ui.label("");
@@ -5593,9 +5629,9 @@ impl App {
                     .show(ctx, |ui| {
                         ui.horizontal_centered(|ui| {
                             if let Some(ref err) = error {
-                                ui.label(egui::RichText::new(format!("⚠ {}", err)).color(egui::Color32::RED));
+                                ui.label(egui::RichText::new(format!("\u{E4E0} {}", err)).color(egui::Color32::RED));
                             }
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button("\u{E4F6}").clicked() {
                                 self.error_message = None;
                             }
                         });
@@ -5616,7 +5652,7 @@ impl App {
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.label(message);
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("\u{E4F6}").clicked() {
                             self.status_message = None;
                             self.status_timer = 0.0;
                         }
@@ -5633,7 +5669,7 @@ impl App {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
-                        ui.label("⏳ Flux interrompu — reconnexion en cours…");
+                        ui.label("\u{E2B2} Flux interrompu — reconnexion en cours…");
                         if ui.small_button("Arrêter").clicked() {
                             let _ = self.player.stop();
                         }
@@ -5645,7 +5681,7 @@ impl App {
         if self.show_osd_info && self.config.interface.show_osd && !self.show_statistics {
             let mut lines: Vec<String> = Vec::new();
             if let Some(info) = self.player.media_info() {
-                lines.push(format!("🎬 {}", info.filename));
+                lines.push(format!("\u{E8C2} {}", info.filename));
                 lines.push(format!(
                     "{} / {}   ·   {}x{} @ {:.2} i/s",
                     Self::format_time(self.player.current_position_ms()),
@@ -5688,7 +5724,7 @@ impl App {
                     self.player.get_speed()
                 ));
                 if self.player.reconnexion_en_cours() {
-                    lines.push("⏳ Flux interrompu — reconnexion en cours".to_string());
+                    lines.push("\u{E2B2} Flux interrompu — reconnexion en cours".to_string());
                 }
             } else {
                 lines.push("Aucun média chargé".to_string());
@@ -5697,7 +5733,7 @@ impl App {
             // État de la répétition A-B, s'il y a lieu
             if let (Some(a), Some(b)) = self.player.loop_points() {
                 lines.push(format!(
-                    "🔁 Répétition A-B : {} → {}",
+                    "\u{E3F6} Répétition A-B : {} → {}",
                     Self::format_time(a),
                     Self::format_time(b)
                 ));

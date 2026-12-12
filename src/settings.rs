@@ -55,7 +55,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "interface",
-        icon: "🎨",
+        icon: "\u{E6C8}",
         title: "Interface",
         hint: "Apparence, contrôles à l'écran, dossier des captures",
         default_open: true,
@@ -64,7 +64,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "video",
-        icon: "🎬",
+        icon: "\u{E8C2}",
         title: "Vidéo",
         hint: "Décodage matériel, mise à l'échelle, netteté, géométrie",
         default_open: true,
@@ -73,7 +73,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "image",
-        icon: "🖼",
+        icon: "\u{E2CA}",
         title: "Image — filtres",
         hint: "Détramage, débruitage, désentrelacement, réglages manuels",
         default_open: true,
@@ -82,7 +82,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "audio",
-        icon: "🔊",
+        icon: "\u{E44A}",
         title: "Audio",
         hint: "Périphérique de sortie, volume, égaliseur 18 bandes",
         default_open: false,
@@ -91,7 +91,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "subtitles",
-        icon: "📝",
+        icon: "\u{E1A8}",
         title: "Sous-titres",
         hint: "Chargement, apparence du texte, synchronisation",
         default_open: false,
@@ -109,7 +109,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         id: "playback",
-        icon: "▶",
+        icon: "\u{E3D0}",
         title: "Lecture",
         hint: "Reprise de position, vitesse",
         default_open: false,
@@ -211,7 +211,7 @@ fn dessiner_raccourcis(app: &mut App, ui: &mut egui::Ui) {
         for (combinaison, garde, ecrasee) in conflits {
             ui.label(
                 egui::RichText::new(format!(
-                    "⚠ {} est utilisé par « {} » et « {} » : seul le premier répond",
+                    "\u{E4E0} {} est utilisé par « {} » et « {} » : seul le premier répond",
                     combinaison.affichage(),
                     garde.libelle(),
                     ecrasee.libelle()
@@ -222,7 +222,7 @@ fn dessiner_raccourcis(app: &mut App, ui: &mut egui::Ui) {
     }
     if app.capture_raccourci.is_some() {
         ui.label(
-            egui::RichText::new("⏳ Appuyez sur la combinaison à associer (Échap : annuler)…")
+            egui::RichText::new("\u{E2B2} Appuyez sur la combinaison à associer (Échap : annuler)…")
                 .strong()
                 .color(egui::Color32::from_rgb(120, 200, 255)),
         );
@@ -243,7 +243,7 @@ fn dessiner_raccourcis(app: &mut App, ui: &mut egui::Ui) {
             let actuelle = app.raccourcis.affichage(*action);
             let en_capture = app.capture_raccourci == Some(*action);
             let libelle = if en_capture {
-                "⏳ … ".to_string()
+                "\u{E2B2} … ".to_string()
             } else {
                 actuelle
             };
@@ -335,7 +335,7 @@ pub fn window(ctx: &egui::Context, app: &mut App) -> bool {
         &mut ouvert,
         [560.0, 680.0],
         false, // le corps défile déjà (ScrollArea ci-dessous)
-        egui::Window::new("⚙ Préférences")
+        egui::Window::new("\u{E270} Préférences")
             .collapsible(true)
             .resizable(true)
             .default_pos([24.0, 24.0])
@@ -600,7 +600,7 @@ fn dessiner_profils(app: &mut App, ui: &mut egui::Ui) {
             let nom = app.profil_nom.trim().to_string();
             let possible = !nom.is_empty();
             let bouton = ui
-                .add_enabled(possible, egui::Button::new("💾 Enregistrer"))
+                .add_enabled(possible, egui::Button::new("\u{E248} Enregistrer"))
                 .on_hover_text("Capture les réglages vidéo, audio et sous-titres actuels");
             tracing::debug!(
                 target: "kinterface",
@@ -660,7 +660,7 @@ fn dessiner_profils(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(egui::RichText::new(profil.resume()).small().weak());
             });
             ui.horizontal(|ui| {
-                let appliquer = ui.button("▶ Appliquer");
+                let appliquer = ui.button("\u{E3D0} Appliquer");
                 tracing::debug!(
                     target: "kinterface",
                     "prefs profil {} bouton appliquer rect {:?}",
@@ -673,7 +673,7 @@ fn dessiner_profils(app: &mut App, ui: &mut egui::Ui) {
                 if ui.button("⬆ Exporter…").clicked() {
                     a_exporter = Some(i);
                 }
-                if ui.button("🗑 Supprimer").clicked() {
+                if ui.button("\u{E4A6} Supprimer").clicked() {
                     a_supprimer = Some(i);
                 }
             });
@@ -771,7 +771,7 @@ fn dessiner_profils(app: &mut App, ui: &mut egui::Ui) {
                             .color(egui::Color32::from_rgb(255, 170, 60)),
                     );
                 }
-                let bouton = ui.button("🗑");
+                let bouton = ui.button("\u{E4A6}");
                 tracing::debug!(
                     target: "kinterface",
                     "prefs regle {} bouton supprimer rect {:?}",
@@ -838,7 +838,7 @@ fn dessiner_profils(app: &mut App, ui: &mut egui::Ui) {
             let possible = !app.regle_motif.trim().is_empty()
                 && noms.iter().any(|n| n == &app.regle_profil);
             let bouton = ui
-                .add_enabled(possible, egui::Button::new("➕ Ajouter la règle"))
+                .add_enabled(possible, egui::Button::new("\u{E3D4} Ajouter la règle"))
                 .on_hover_text("Le profil de ce type de média s'appliquera à l'ouverture");
             tracing::debug!(
                 target: "kinterface",
@@ -873,7 +873,7 @@ fn dessiner_profils(app: &mut App, ui: &mut egui::Ui) {
     });
 
     sous_section(ui, "Importer un profil", |ui| {
-        if ui.button("📂 Choisir un fichier .json…").clicked() {
+        if ui.button("\u{E256} Choisir un fichier .json…").clicked() {
             if let Some(chemin) = rfd::FileDialog::new()
                 .add_filter("Profil RMPlayer", &["json"])
                 .pick_file()
@@ -1386,7 +1386,7 @@ fn dessiner_video(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.horizontal(|ui| {
             if ui
-                .button("🔍 Détecter automatiquement")
+                .button("\u{E30C} Détecter automatiquement")
                 .on_hover_text(
                     "Analyse plusieurs images du film et mesure les bandes sombres \n\
                      (médiane sur les échantillons : une scène sombre isolée ne suffit pas)",
@@ -1441,7 +1441,7 @@ fn dessiner_video(app: &mut App, ui: &mut egui::Ui) {
             if crate::ui::bouton_etat(
                 ui,
                 app.config.video.crop_active() && app.crop_reglage,
-                "✔ Valider le recadrage",
+                "\u{E182} Valider le recadrage",
             )
             .on_hover_text("Applique le recadrage et retire le repère (Entrée)")
             .clicked()
@@ -1941,7 +1941,7 @@ fn dessiner_image(app: &mut App, ui: &mut egui::Ui) {
                     .unwrap_or_else(|| chemin.clone());
                 ui.label(format!("{}. {}", i + 1, nom)).on_hover_text(chemin.as_str());
                 if let Err(raison) = crate::shaders::lire(&etendu) {
-                    ui.label(egui::RichText::new("⚠ ignoré").color(egui::Color32::from_rgb(230, 150, 40)))
+                    ui.label(egui::RichText::new("\u{E4E0} ignoré").color(egui::Color32::from_rgb(230, 150, 40)))
                         .on_hover_text(raison);
                 }
                 if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("Plus tôt dans l'ordre").clicked() {
@@ -1950,7 +1950,7 @@ fn dessiner_image(app: &mut App, ui: &mut egui::Ui) {
                 if ui.add_enabled(i + 1 < total, egui::Button::new("↓").small()).on_hover_text("Plus tard dans l'ordre").clicked() {
                     monter = Some(i + 1);
                 }
-                if ui.small_button("✕").on_hover_text("Retirer de la liste").clicked() {
+                if ui.small_button("\u{E4F6}").on_hover_text("Retirer de la liste").clicked() {
                     retirer = Some(i);
                 }
             });
@@ -1966,7 +1966,7 @@ fn dessiner_image(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         ui.horizontal(|ui| {
-            if ui.button("➕ Ajouter un shader…").clicked() {
+            if ui.button("\u{E3D4} Ajouter un shader…").clicked() {
                 if let Some(chemin) = rfd::FileDialog::new()
                     .add_filter("Shaders GLSL", &["glsl", "hook", "frag", "txt"])
                     .pick_file()
@@ -2310,7 +2310,7 @@ fn dessiner_audio(app: &mut App, ui: &mut egui::Ui) {
         });
         // `toggle_mute` est une bascule : un bouton (et non une case à cocher dont
         // l'état serait à maintenir en double avec le lecteur).
-        if ui.button("🔇 Muet / son (M)").clicked() {
+        if ui.button("\u{E45A} Muet / son (M)").clicked() {
             app.player.toggle_mute();
         }
     });

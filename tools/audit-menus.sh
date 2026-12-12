@@ -124,7 +124,7 @@ for ligne in open(sys.argv[1], encoding="utf-8", errors="replace"):
     ligne = re.sub(r"\x1b\[[0-9;]*m", "", ligne)
     if "menu-titre rect" in ligne:
         rects.append(re.search(r"rect (\[\[.*?\]\])", ligne).group(1))
-ORDRE = ["📁 Fichier", "▶ Lecture", "🔊 Audio", "📝 Sous-titres", "📋 Playlist", "⚙ Préférences"]
+ORDRE = [" Fichier", " Lecture", " Audio", " Sous-titres", " Playlist", " Préférences"]
 i = [o for o in ORDRE if sys.argv[2] in o or o in sys.argv[2]]
 # appelé avec l'index
 try:
@@ -327,7 +327,7 @@ verifie_menu 5 "Préférences" 3
 
 echo "== Effet réel de chaque entrée =="
 # Fichier
-clic 0 "✕ Fermer" "RMPlayer quitté" "Fichier ▸ Fermer ferme le lecteur"
+clic 0 " Fermer" "RMPlayer quitté" "Fichier ▸ Fermer ferme le lecteur"
 # (le lecteur est fermé : on le relance pour la suite)
 sleep 1
 "$KP" "$BASE/media.mkv" "$SECONDE" >"$BASE/journal.log" 2>&1 &
@@ -339,16 +339,16 @@ xdotool mousemove 640 400; xdotool windowfocus --sync "$WID" 2>/dev/null || true
 sleep 1
 
 # Lecture
-clic 1 "⏸ Pause" "Menu Lecture : Pause|Pause$" "Lecture ▸ Pause met en pause"
-clic 1 "▶ Lecture" "Menu Lecture : Lecture|Lecture$" "Lecture ▸ Lecture reprend"
-clic 1 "⏭ Suivant (N)" "Chargement du média" "Lecture ▸ Suivant change de média"
-clic 1 "⏮ Précédent (P)" "Chargement du média" "Lecture ▸ Précédent revient en arrière"
-clic 1 "⏭ Chapitre suivant (Page↓)" "Chapitre suivant" "Lecture ▸ Chapitre suivant saute au chapitre"
+clic 1 " Pause" "Menu Lecture : Pause|Pause$" "Lecture ▸ Pause met en pause"
+clic 1 " Lecture" "Menu Lecture : Lecture|Lecture$" "Lecture ▸ Lecture reprend"
+clic 1 " Suivant (N)" "Chargement du média" "Lecture ▸ Suivant change de média"
+clic 1 " Précédent (P)" "Chargement du média" "Lecture ▸ Précédent revient en arrière"
+clic 1 " Chapitre suivant (Page↓)" "Chapitre suivant" "Lecture ▸ Chapitre suivant saute au chapitre"
 clic 1 "Répéter le fichier" "Répétition : Fichier" "Lecture ▸ Répéter le fichier active la répétition"
 
 # Audio
-clic 2 "🔇 Couper le son" "Mute: true" "Audio ▸ Couper le son coupe le son"
-clic 2 "🔊 Rétablir le son" "Mute: false" "Audio ▸ Rétablir le son le remet"
+clic 2 " Couper le son" "Mute: true" "Audio ▸ Couper le son coupe le son"
+clic 2 " Rétablir le son" "Mute: false" "Audio ▸ Rétablir le son le remet"
 # On choisit une piste AUTRE que l'active : recliquer la piste courante ne fait
 # rien par construction (`if rep.clicked() && !actif`).
 clic 2 "eng" "piste audio choisie" "Audio ▸ change de piste audio"
@@ -366,9 +366,9 @@ clic 4 "Afficher / masquer le panneau (L)" "Panneau playlist" "Playlist ▸ affi
 xdotool key L; sleep 0.4
 
 # Préférences
-clic 5 "🎨 Réglages… (F5)" "Fenêtre Préférences ouverte" "Préférences ▸ ouvre les réglages"
+clic 5 " Réglages… (F5)" "Fenêtre Préférences ouverte" "Préférences ▸ ouvre les réglages"
 xdotool key Escape; sleep 0.5
-clic 5 "📊 Statistiques (I)" "Fenêtre Statistiques" "Préférences ▸ ouvre les statistiques"
+clic 5 " Statistiques (I)" "Fenêtre Statistiques" "Préférences ▸ ouvre les statistiques"
 xdotool key Escape; sleep 0.5
 clic 5 "ℹ À propos (F2)" "Fenêtre À propos ouverte" "Préférences ▸ ouvre À propos"
 xdotool key Escape; sleep 0.5
