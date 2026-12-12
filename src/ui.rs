@@ -120,6 +120,8 @@ pub struct App {
     mesure_tours: MesureTours,
     /// Texture GPU de la vidéo (réutilisée au lieu d'être recréée chaque frame)
     video_texture: Option<egui::TextureHandle>,
+    /// `VideoRenderer::generation` de l'image déjà envoyée dans `video_texture`.
+    video_texture_generation: u64,
     /// Table des raccourcis effective (défauts + personnalisation).
     pub(crate) raccourcis: TableauRaccourcis,
     /// Piste de sous-titres choisie à la main, par média (si `subtitles.remember_track`).
@@ -893,6 +895,7 @@ impl App {
             mesure_tours: MesureTours::new(),
             frame_counter: 0,
             video_texture: None,
+            video_texture_generation: 0,
             raccourcis,
             pistes_choisies: crate::pistes::PistesChoisies::load(),
             signets: crate::signets::Signets::load(),
@@ -1175,18 +1178,13 @@ impl App {
         let (w, h, pixels) = match natif {
             Some(image) => image,
             None => {
-                let (width, height) = self.renderer.get_dimensions();
-                let frame = self.renderer.get_frame();
-                let (Some(frame), w, h) = (frame, width, height) else {
+                let Some(image) = self.renderer.image() else {
                     self.status_message = Some("Capture impossible : aucune image affichée".to_string());
                     return;
                 };
-                let expected = (w as usize) * (h as usize) * 4;
-                if w == 0 || h == 0 || frame.len() < expected {
-                    self.status_message = Some("Capture impossible : image incomplète".to_string());
-                    return;
-                }
-                (w, h, frame[..expected].to_vec())
+                let (w, h) = (image.size[0] as u32, image.size[1] as u32);
+                // Alpha opaque : les octets de `Color32` sont le RGBA attendu par l'encodeur.
+                (w, h, bytemuck::cast_slice::<egui::Color32, u8>(&image.pixels).to_vec())
             }
         };
 
@@ -4640,21 +4638,23 @@ impl App {
                     });
                 });
             } else {
-                if let Some(frame_data) = self.renderer.get_frame() {
+                if let Some(image) = self.renderer.image() {
                     let (width, height) = self.renderer.get_dimensions();
                     if width > 0 && height > 0 {
-                        let expected = (width as usize) * (height as usize) * 4;
-                        if frame_data.len() == expected {
-                            let image = egui::ColorImage::from_rgba_unmultiplied(
-                                [width as usize, height as usize],
-                                &frame_data,
-                            );
-
-                            // Réutilise la texture GPU si les dimensions n'ont pas changé
+                        let generation = self.renderer.generation();
+                        {
+                            // Réutilise la texture GPU si les dimensions n'ont pas changé, et ne
+                            // la téléverse que si une NOUVELLE image est arrivée : la fenêtre se
+                            // redessine bien plus souvent que la vidéo ne change (survol, OSD,
+                            // 60 Hz contre 24 i/s), et chaque envoi coûtait ~33 Mo en 4K.
+                            // `image` est une `Arc` : aucune recopie des pixels ici.
                             let tex_size = [width as usize, height as usize];
                             let handle = match &mut self.video_texture {
                                 Some(h) if h.size() == tex_size => {
-                                    h.set(image, egui::TextureOptions::default());
+                                    if self.video_texture_generation != generation {
+                                        h.set(image, egui::TextureOptions::default());
+                                        self.video_texture_generation = generation;
+                                    }
                                     h.clone()
                                 }
                                 _ => {
@@ -4664,6 +4664,7 @@ impl App {
                                         egui::TextureOptions::default(),
                                     );
                                     self.video_texture = Some(h.clone());
+                                    self.video_texture_generation = generation;
                                     h
                                 }
                             };

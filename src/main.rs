@@ -1125,7 +1125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         match player.dump_frame_at(position_ms) {
             Some(frame) => {
-                match ui::save_png(&sortie, frame.width, frame.height, &frame.data) {
+                match ui::save_png(&sortie, frame.width, frame.height, frame.octets_rgba()) {
                     Ok(()) => {
                         println!(
                             "image écrite: {} ({}x{}, PTS {} ms, filtres « {} »)",

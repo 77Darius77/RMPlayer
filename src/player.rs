@@ -15,8 +15,12 @@ use std::time::Duration;
 use ffmpeg_sys_next::*;
 
 /// Une frame vidéo décodée, prête à l'affichage (RGBA, 4 octets/pixel).
+///
+/// Les pixels sont des `egui::Color32` (alpha opaque) : l'interface les déplace tels quels dans
+/// une `ColorImage`, sans recopie ni conversion (`renderer.rs`). `octets_rgba` donne la vue en
+/// octets pour les encodeurs et les mesures.
 pub struct VideoFrame {
-    pub data: Vec<u8>,
+    pub data: Vec<egui::Color32>,
     pub width: u32,
     pub height: u32,
     pub pts_ms: u64,
@@ -30,6 +34,11 @@ impl VideoFrame {
     /// le plafond de la file d'images prêtes passe par ici.
     pub fn octets(&self) -> usize {
         std::mem::size_of_val(self.data.as_slice())
+    }
+
+    /// Les pixels vus comme des octets RGBA (sans recopie).
+    pub fn octets_rgba(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.data)
     }
 }
 
@@ -3750,7 +3759,7 @@ impl VideoPlayer {
             }
             // Seuil de « noir » : 18/255 (les bandes d'un film sont presque toujours
             // à 16 ou 0, alors qu'un ciel nocturne monte plus haut).
-            mesures.push(bordures_sombres(&frame.data, frame.width, frame.height, 18));
+            mesures.push(bordures_sombres(frame.octets_rgba(), frame.width, frame.height, 18));
         }
 
         // Restauration de l'état.
@@ -7297,7 +7306,7 @@ unsafe fn scale_frame_to_rgba(
     filters_description: &str,
     gpu_filters: Option<&str>,
     dims_out: &mut (u32, u32),
-) -> Option<Vec<u8>> {
+) -> Option<Vec<egui::Color32>> {
     // Taille de réduction souhaitée, calculée AVANT le rapatriement : c'est elle
     // qui permet de faire la réduction dans le GPU plutôt qu'après la copie.
     let (cible_w, cible_h) = {
@@ -7541,9 +7550,11 @@ unsafe fn scale_frame_to_rgba(
         return None;
     }
 
+    // Tampon directement au format de pixels d'egui (4 octets, aligné sur 4) : l'interface le
+    // déplace dans une `ColorImage` sans recopie (`renderer.rs`).
     let linesize = dw * 4;
-    let mut buffer = vec![0u8; (linesize * dh) as usize];
-    let dst_data: [*mut u8; 4] = [buffer.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()];
+    let mut buffer = vec![egui::Color32::TRANSPARENT; (dw * dh) as usize];
+    let dst_data: [*mut u8; 4] = [buffer.as_mut_ptr() as *mut u8, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()];
     let dst_stride: [c_int; 4] = [linesize, 0, 0, 0];
 
     sws_scale(
@@ -8401,7 +8412,7 @@ mod tests_file_images_pretes {
     use super::*;
 
     fn image(octets: usize, pts_ms: u64, generation: u64) -> VideoFrame {
-        VideoFrame { data: vec![0; octets], width: 1, height: 1, pts_ms, generation }
+        VideoFrame { data: vec![egui::Color32::TRANSPARENT; octets.div_ceil(4)], width: 1, height: 1, pts_ms, generation }
     }
 
     #[test]

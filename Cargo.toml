@@ -11,6 +11,8 @@ ffmpeg-sys-next = { version = "7.1", features = ["avcodec", "avformat", "avfilte
 
 # UI ImGUI (légère)
 egui = "0.33"
+# Vue en octets des pixels `Color32` sans recopie (déjà tiré par egui/ecolor).
+bytemuck = "1"
 eframe = { version = "0.33", features = ["default_fonts", "wayland", "x11"] }
 egui_extras = { version = "0.33", features = ["image"] }
 # Icônes de l'interface (police Phosphor, MIT) : trait et taille uniformes, à la
