@@ -1,0 +1,125 @@
+# Étude — afficher l'image en YUV, convertie par un shader
+
+Établie le 2026-12-12 sur la branche `affichage/sans-copie` (après `04d39b6`). **Étude seulement :
+aucun code n'est modifié.** Ce qui est affirmé sur le code a été lu dans `src/` et dans les sources
+des dépendances (`~/.cargo/registry`) ; chaque chiffre est mesuré, avec la commande qui le produit.
+
+**Question.** Aujourd'hui, chaque image passe par `sws_scale` (CPU) pour devenir un tampon RGBA
+8 bits (`scale_frame_to_rgba`, `src/player.rs`), téléversé ensuite dans une texture egui. Peut-on
+envoyer au GPU les plans YUV tels quels (NV12, YUV420P, 8 ou 10 bits) et faire la conversion en
+RGB dans un shader ?
+
+## 1. Le rendu actuel : eframe en OpenGL (glow), pas wgpu
+
+- `Cargo.toml` : `eframe = { version = "0.33", features = [...] }` **sans** `default-features = false` :
+  les fonctions par défaut d'eframe 0.33 incluent `glow`, et `wgpu` n'est pas demandé.
+  `cargo tree -i egui_glow` → `egui_glow 0.33.3 ← eframe ← rmplayer` ; `cargo tree -i wgpu` → rien
+  (wgpu figure dans `Cargo.lock` mais n'est pas compilé). `NativeOptions` garde `..Default::default()`,
+  donc `Renderer::Glow`. Le commentaire de tête de `src/main.rs` (« wgpu/Vulkan pour le rendu GPU »)
+  est inexact.
+- **Ce que glow permet, sans changer de moteur** (vérifié dans `egui_glow-0.33.3/src/painter.rs`) :
+  - `egui::PaintCallback` + `egui_glow::CallbackFn::new(|info, painter| …)`, qui donne
+    `painter.gl()` : un `glow::Context` dans lequel on peut créer trois textures (Y en `R8`, UV en
+    `RG8` pour NV12, ou U et V en `R8` pour YUV420P ; `R16` pour P010/10 bits), les remplir par
+    `glTexSubImage2D` et dessiner un quadrilatère avec un petit shader GLSL ES 3.0 ;
+  - ou mieux, `Painter::register_native_texture` / `replace_native_texture` : on rend le YUV dans
+    une texture RGBA **GPU** (FBO) et egui l'affiche comme aujourd'hui (`ui.image`, UV, zoom), avec
+    les sous-titres et l'OSD peints par-dessus sans aucun changement. `Frame::gl()` donne le contexte
+    côté `update()` (`eframe-0.33.3/src/epi.rs:749`).
+  - La matrice et la plage existent déjà : `config_video.color_matrix` / `color_range` sont résolus
+    en `sws_setColorspaceDetails` (`src/player.rs`, ~l. 7525). Le shader en prendrait les mêmes
+    valeurs (BT.601, BT.709, BT.2020 non constant ; plage limitée 16–235/240 ou complète).
+- **Basculer en wgpu** : avantages — un seul moteur avec libplacebo (Vulkan), import dmabuf plus
+  naturel côté Vulkan, piste vers une surface 10 bits. Risques — c'est changer la couche d'affichage
+  entière (fenêtres détachables, icône, captures, `audit-ui`), un comportement différent sous Xvfb
+  (les bancs tournent avec llvmpipe ; Vulkan logiciel = lavapipe, non vérifié ici), et winit 0.30
+  n'a de toute façon **aucune** API de couleur (`docs/HDR.md`) : wgpu seul n'apporte pas le HDR.
+  **Conclusion : rester en glow.**
+
+## 2. Ce qui suppose aujourd'hui une image RGBA sur le CPU
+
+| Usage | Où | Avec un affichage YUV |
+|---|---|---|
+| Filtres d'image (luminosité, contraste, saturation, gamma = `eq` ; `hue` ; `colorlevels` ; `gblur` ; `unsharp` ; `crop` = rogner/zoom/glisser ; désentrelacement) | graphe avfilter **avant** `sws_scale` (`src/player.rs` ~l. 5520-5600) | inchangés : ils travaillent sur l'image décodée. Mais **le format de sortie du graphe varie** (`colorlevels` sort du RGB) : le chemin YUV doit accepter ce qu'il reçoit et retomber sur l'actuel sinon |
+| Shaders de pixels (format mpv) | `libplacebo=custom_shader_path=…:format=rgba` (`src/shaders.rs`, `player.rs` ~l. 1126) | sortie **RGBA** : à garder sur le chemin RGBA (ou ajouter une texture RGBA « passe-plat ») |
+| HDR → SDR | GPU : `libplacebo … format=yuv420p` + tramage (`hdr.rs` ~l. 510) ; repli CPU `zscale`+`tonemap` | l'étage GPU sort déjà du **YUV 8 bits tramé** : compatible tel quel |
+| Sous-titres texte, ASS, images (PGS/DVD), OSD | peints par egui **par-dessus** le rectangle de l'image (`draw_subtitles`, `draw_bitmap_subtitle`) | inchangés (aucun accès aux pixels vidéo) |
+| Capture « image affichée » | `self.renderer.image()` → octets RGBA (`take_screenshot`, `ui.rs` ~l. 1160) | plus d'image CPU : relire la texture RGBA du FBO (`glReadPixels`), ou convertir une fois par `sws_scale` à la demande |
+| Capture « taille native », vignettes | décodeur autonome `vignettes::extraire` | inchangés |
+| Détection des bandes noires, `--dump-frame`, `--bench` | `dump_frame_at` → `scale_frame_to_rgba` | garder ce chemin RGBA (ponctuel, non affiché) |
+| Bancs qui mesurent des pixels | 31 scripts importent PIL/numpy ; 12 utilisent `--dump-frame` (dont `verif-couleur`, `verif-filtres`, `verif-hdr`, `verif-cadrage`, `verif-shaders`) | `--dump-frame` ne change pas ; ceux qui lisent la **capture affichée** verront l'arrondi du shader (±1-2 niveaux) au lieu de celui de swscale : seuils à revoir |
+
+Pièges de `docs/AVANCEMENT.md` qui s'appliquent : **piège 1** — les descripteurs DRM/VA-API
+(`AVDRMFrameDescriptor`, `AVHWFramesContext`) viennent de `ffmpeg_sys_next`, jamais redéfinis à la
+main ; **piège 4** — le rappel de dessin tourne dans le fil d'interface : rien de bloquant, en
+particulier pas le verrou du lecteur (**piège 141** : il est déjà tenu pendant `update()`), on ne
+lui passe que l'image prise dans la file.
+
+## 3. Gain attendu, mesuré
+
+**Octets par image** (texture à téléverser, puis copie dans la file d'images prêtes) :
+
+| | RGBA (4 o/px) | NV12 / YUV420P (1,5 o/px) | P010 (3 o/px) |
+|---|---|---|---|
+| 1080p | 8,3 Mo — 199 Mo/s à 24 i/s | 3,1 Mo — 75 Mo/s | 6,2 Mo |
+| 4K | 33,2 Mo — 796 Mo/s | 12,4 Mo — 299 Mo/s | 24,9 Mo |
+
+**Coût de `sws_scale`.** Profil de `rmplayer --bench 150 --bench-taille 0x0` (VA-API, taille
+native, `perf record`) : **libswscale = 91 % du CPU** en 1080p comme en 4K. Débit mesuré
+(`--bench 200`, VA-API) : 1080p natif 11,5 ms/image (87 i/s) ; **4K natif 47,1 ms/image (21 i/s,
+sous les 24 i/s du film)** ; 4K réduit à 1280×720 par `scale_vaapi` 17,8 ms/image.
+
+**Découverte en chemin : `SWS_ACCURATE_RND` coûte un facteur 10.** `scaling_flags()` l'ajoute
+toujours. Mesure isolée (`ffmpeg -benchmark -threads 1 -filter_threads 1 … -vf <filtre> -f null -`,
+temps CPU moins celui du décodage seul, par image) :
+
+| Conversion → RGBA | avec `accurate_rnd` | sans |
+|---|---|---|
+| 1080p, même taille | 9,2 ms | **0,7 ms** |
+| 4K, même taille | 36,6 ms | **3,4 ms** |
+| 1080p → 720p Lanczos | 8,3 ms | 3,6 ms |
+| 4K → 720p Lanczos | 16,3 ms | 8,0 ms |
+
+Le drapeau désactive les conversions SIMD de swscale. Le shader supprimerait ces 0,7 à 37 ms en
+entier, mais l'essentiel s'obtient déjà en retirant le drapeau là où il n'y a pas de réduction
+(écart d'arrondi à mesurer : ±1 niveau attendu).
+
+## 4. Au-delà : dmabuf VA-API → EGLImage
+
+Avec VA-API, l'image est déjà dans le GPU. Aujourd'hui elle est **rapatriée** (`av_hwframe_transfer_data`
+ou `scale_vaapi` + `hwdownload`, ~l. 6954), convertie par le CPU, puis **renvoyée** au GPU.
+L'étape ultime : `av_hwframe_map(… AV_PIX_FMT_DRM_PRIME)` → descripteur dmabuf →
+`eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` par plan → `glEGLImageTargetTexture2DOES`, sans aucune
+copie. Conditions : accès à l'`EGLDisplay` d'eframe (glutin le possède ; egui_glow ne l'expose pas —
+à vérifier, sinon `eglGetCurrentDisplay` dans le rappel), extensions `EGL_EXT_image_dma_buf_import`
+(+ `_modifiers`) présentes sous Wayland/Mesa mais **pas sous Xvfb** (GLX/llvmpipe) : les bancs
+devront garder le chemin avec rapatriement. Tout filtre CPU impose de toute façon le rapatriement.
+
+**Pourquoi ETAT-COURT le liait au HDR** : `docs/OPTIMISATION.md` (chantier 5) chiffrait le gain à
+« ~5 ms de copie et de téléversement » et le classait « très lourd » ; ETAT-COURT en concluait qu'il
+« n'a de sens qu'avec une surface capable de HDR », parce que le **passthrough** HDR exige de ne pas
+convertir sur le CPU. Les mesures ci-dessus changent ce jugement : en SDR, la conversion coûte
+jusqu'à 37 ms/image en 4K, bien plus que les 5 ms supposés. Le chemin YUV vaut donc pour lui-même ;
+le HDR reste bloqué par winit, pas par l'affichage.
+
+## 5. Recommandation et étapes vérifiables
+
+**Recommandation : rester en glow, procéder par étapes, la première ne touchant pas l'affichage.**
+
+0. **Retirer `SWS_ACCURATE_RND` quand la taille ne change pas** (et le mesurer en réduction).
+   Vérifier : `--bench` 1080p/4K avant/après ; `verif-couleur`, `verif-filtres`, `verif-capture`
+   (écart de pixels ≤ 1 niveau). Gain attendu : 4K natif 47 → ~14 ms/image.
+1. **Chemin YUV 8 bits (NV12 et YUV420P) en glow** : la file transporte les plans au lieu du RGBA ;
+   un FBO converti par shader est enregistré par `register_native_texture` ; tout autre format
+   (RGB, shaders de pixels) garde le chemin actuel. Bancs à ajouter : `verif-rendu-yuv` (mire de
+   barres en BT.601/709 × plage limitée/complète, capture affichée comparée à `--dump-frame`, écart
+   ≤ 2 niveaux ; bascule YUV ↔ RGBA en activant `colorlevels` pendant la lecture ; changement de
+   taille de fenêtre). Rejouer `verif-capture`, `verif-saut-pause`, `verif-fenetre`, `verif-filtres`.
+2. **10 bits (P010 / YUV420P10) en `R16`** avec tramage dans le shader, lorsqu'aucun étage HDR ne
+   tourne. Banc : dégradé 10 bits, comptage des marches.
+3. **dmabuf → EGLImage** sous Wayland quand aucun filtre CPU n'est actif, repli automatique sinon.
+   Banc : drapeau dans le journal + mesure CPU/images par seconde en 4K (sur le bureau réel, car
+   Xvfb n'a pas l'extension).
+
+Chaque étape garde l'ancien chemin derrière un réglage (`video.rendu_yuv`), pour comparer et
+revenir en arrière.
