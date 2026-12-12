@@ -25,6 +25,7 @@ mod positions;
 mod raccourcis;
 mod x11;
 mod renderer;
+mod rendu_yuv;
 mod subtitles;
 mod audio;
 mod utils;
@@ -1316,6 +1317,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // demande (sinon le texte garde la police par défaut du lecteur).
             ui::installer_police_sous_titre(&cc.egui_ctx, &config.subtitles.font_family);
             let mut app = ui::App::new(config);
+            // Conversion couleur par le GPU (rendu YUV) : seulement avec le contexte OpenGL d'eframe.
+            app.brancher_gl(cc.gl.clone());
             app.brancher_instance(instance.take());
             if force_software {
                 app.player.set_hardware_decoding(false);

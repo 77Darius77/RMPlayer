@@ -222,6 +222,12 @@ pub struct VideoSettings {
     /// pilote refuse l'échelle matérielle. Laisser à `true` : c'est un repli sûr.
     #[serde(default = "default_vrai")]
     pub gpu_scaling: bool,
+    /// Conversion couleur par le GPU (rendu YUV) : sans filtre CPU ni redimensionnement CPU, les
+    /// plans YUV 8 bits (NV12, YUV420P) sont envoyés tels quels et un shader OpenGL fait la
+    /// conversion en RVB (même matrice et même plage que swscale). Sinon, ou décoché, conversion
+    /// RGBA par le CPU comme avant. Voir `docs/ETUDE-RENDU-YUV.md`.
+    #[serde(default = "default_vrai")]
+    pub rendu_yuv: bool,
     /// Méthode de réduction/agrandissement côté CPU
     #[serde(default = "default_scaling_method", deserialize_with = "tolerant_scaling")]
     pub scaling_method: ScalingMethod,
@@ -1705,6 +1711,7 @@ impl Default for VideoSettings {
         Self {
             hardware_decoding: true,
             gpu_scaling: true,
+            rendu_yuv: true,
             scaling_method: ScalingMethod::Lanczos,
             deband: false,
             denoise: 0,

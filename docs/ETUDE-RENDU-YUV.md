@@ -126,12 +126,30 @@ le HDR reste bloqué par winit, pas par l'affichage.
      `verif-saut-pause` 5/5, `verif-fenetre` 9/9. `verif-hdr` §12c compte désormais les refus
      **par ouverture du média** : le clip 4K de 2 s finissait dans les 5 s du banc et la lecture
      continue le rouvrait (second refus, légitime). Aucun seuil n'a été baissé.
-1. **Chemin YUV 8 bits (NV12 et YUV420P) en glow** : la file transporte les plans au lieu du RGBA ;
-   un FBO converti par shader est enregistré par `register_native_texture` ; tout autre format
-   (RGB, shaders de pixels) garde le chemin actuel. Bancs à ajouter : `verif-rendu-yuv` (mire de
-   barres en BT.601/709 × plage limitée/complète, capture affichée comparée à `--dump-frame`, écart
-   ≤ 2 niveaux ; bascule YUV ↔ RGBA en activant `colorlevels` pendant la lecture ; changement de
-   taille de fenêtre). Rejouer `verif-capture`, `verif-saut-pause`, `verif-fenetre`, `verif-filtres`.
+1. **Chemin YUV 8 bits (NV12, YUV420P, YUVJ420P) en glow — FAIT (2026-12-13).**
+   - **Conception** : `VideoFrame.data` est un `ContenuImage` (`Rgba(Vec<Color32>)` ou
+     `Yuv(ImageYuv)` : plans compacts, matrice `SWS_CS_*`, plage) ; `octets()` reste le seul calcul
+     de taille pour le plafond de la file. `chemin_yuv()` (`src/player.rs`) choisit par image : réglage
+     `video.rendu_yuv` (défaut oui) ET convertisseur OpenGL prêt, **aucun filtre CPU**, **aucun
+     redimensionnement CPU** (la réduction `scale_vaapi` est permise), format 8 bits 4:2:0. Sinon
+     swscale comme avant (filtres, shaders, HDR, 10 bits, réduction CPU). `src/rendu_yuv.rs` téléverse
+     les plans (`R8`/`RG8`), convertit dans un FBO (matrice et plage calculées sur le CPU, mêmes valeurs
+     que swscale) et la texture est enregistrée une fois par `Frame::register_native_glow_texture` :
+     egui l'affiche comme avant (sous-titres, OSD, glisser inchangés). `--dump-frame`, `--bench`, la
+     détection des bandes noires et les vignettes restent en RGBA (`dump_frame_at` coupe le chemin
+     YUV). La capture « affichée » relit le FBO (`glReadPixels`).
+   - **Banc `verif-rendu-yuv`** 9/9 : BT.709 limitée, BT.601 limitée, BT.709 complète (YUVJ420P) et
+     NV12 (VA-API), chacun réglage actif/coupé, écart moyen à l'écran **0,76 à 1,28/255** ; bascule par
+     le miroir (filtre CPU → RGBA, image retournée ; retiré → YUV) ; fenêtre réduite (RGBA) puis rendue
+     (YUV, même image) ; saut en pause ; capture identique au chemin RGBA (écart 1,40/255).
+     Bancs existants : `verif-capture` 9/9, `verif-filtres` 20/20, `verif-saut-pause` 5/5 (qui passe
+     désormais par le chemin YUV), `verif-fenetre` 9/9, `verif-hdr` 36/36.
+   - **Mesure** (lecture réelle sous Xvfb, fenêtre 3840×2160, VA-API, temps CPU sur 15 s, 2 passes,
+     contre `d735e33`) : 1080p — fil de décodage **3,57 → 1,03 s** (−71 %), fil d'interface 1,18 →
+     1,02 s ; 4K réduite à 3772×2122 par `scale_vaapi` — décodage **6,83 → 2,67 s** (−61 %),
+     interface 1,51 → 1,16 s. Octets envoyés au GPU par image : 1080p 8,3 → **3,1 Mo**, 3772×2122
+     32,0 → **12,0 Mo**. En décodage logiciel, le gain est faible (1080p : 2,40 → 2,19 s, le décodage
+     domine) et la 4K logicielle affichée plus petite que la source reste en RGBA (réduction CPU).
 2. **10 bits (P010 / YUV420P10) en `R16`** avec tramage dans le shader, lorsqu'aucun étage HDR ne
    tourne. Banc : dégradé 10 bits, comptage des marches.
 3. **dmabuf → EGLImage** sous Wayland quand aucun filtre CPU n'est actif, repli automatique sinon.

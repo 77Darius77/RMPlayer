@@ -14,13 +14,57 @@ use std::time::Duration;
 
 use ffmpeg_sys_next::*;
 
-/// Une frame vidéo décodée, prête à l'affichage (RGBA, 4 octets/pixel).
+/// Plans YUV 8 bits d'une image, compacts (largeur de ligne = largeur du plan, sans marge), à
+/// convertir en RVB par le GPU (`rendu_yuv.rs`). Voir `docs/ETUDE-RENDU-YUV.md`, étape 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatYuv {
+    /// Plan Y puis plan UV entrelacé (sortie du décodage VA-API rapatrié).
+    Nv12,
+    /// Plans Y, U, V séparés (décodage logiciel H.264/HEVC 8 bits, etc.).
+    Yuv420p,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageYuv {
+    pub format: FormatYuv,
+    pub largeur: u32,
+    pub hauteur: u32,
+    /// Matrice (`SWS_CS_*`), la même que celle qu'aurait reçue `sws_setColorspaceDetails`.
+    pub coef: i32,
+    /// Plage source complète (0–255) ; sinon limitée (16–235/240).
+    pub plage_complete: bool,
+    /// Y (largeur × hauteur), puis UV (NV12) ou U puis V (YUV420P), chroma en ⌈l/2⌉ × ⌈h/2⌉.
+    pub plans: Vec<u8>,
+}
+
+impl ImageYuv {
+    /// Largeur et hauteur des plans de chrominance.
+    pub fn taille_chroma(&self) -> (u32, u32) {
+        (self.largeur.div_ceil(2), self.hauteur.div_ceil(2))
+    }
+
+    /// Longueur attendue de `plans` pour ces dimensions.
+    pub fn octets_attendus(format: FormatYuv, largeur: u32, hauteur: u32) -> usize {
+        let _ = format; // NV12 (UV entrelacé) et YUV420P (U puis V) ont la même taille
+        let (cl, ch) = (largeur.div_ceil(2) as usize, hauteur.div_ceil(2) as usize);
+        largeur as usize * hauteur as usize + 2 * cl * ch
+    }
+}
+
+/// Contenu d'une image prête : RGBA converti par le CPU (chemin historique), ou plans YUV
+/// convertis par le GPU au moment de l'affichage.
+pub enum ContenuImage {
+    Rgba(Vec<egui::Color32>),
+    Yuv(ImageYuv),
+}
+
+/// Une frame vidéo décodée, prête à l'affichage.
 ///
-/// Les pixels sont des `egui::Color32` (alpha opaque) : l'interface les déplace tels quels dans
-/// une `ColorImage`, sans recopie ni conversion (`renderer.rs`). `octets_rgba` donne la vue en
-/// octets pour les encodeurs et les mesures.
+/// En RGBA, les pixels sont des `egui::Color32` (alpha opaque) : l'interface les déplace tels quels
+/// dans une `ColorImage`, sans recopie ni conversion (`renderer.rs`). `octets_rgba` donne la vue
+/// en octets pour les encodeurs et les mesures (chemins où le YUV n'est jamais produit).
 pub struct VideoFrame {
-    pub data: Vec<egui::Color32>,
+    pub data: ContenuImage,
     pub width: u32,
     pub height: u32,
     pub pts_ms: u64,
@@ -33,12 +77,20 @@ impl VideoFrame {
     /// Mémoire occupée par les pixels de l'image. **Seul** endroit qui connaît la forme du tampon :
     /// le plafond de la file d'images prêtes passe par ici.
     pub fn octets(&self) -> usize {
-        std::mem::size_of_val(self.data.as_slice())
+        match &self.data {
+            ContenuImage::Rgba(p) => std::mem::size_of_val(p.as_slice()),
+            ContenuImage::Yuv(y) => y.plans.len(),
+        }
     }
 
-    /// Les pixels vus comme des octets RGBA (sans recopie).
+    /// Les pixels vus comme des octets RGBA (sans recopie). Vide pour une image YUV : les chemins
+    /// qui lisent les pixels sur le CPU (`--dump-frame`, bandes noires) n'en reçoivent jamais
+    /// (`VideoPlayer::rendu_yuv` est coupé pendant `dump_frame_at`).
     pub fn octets_rgba(&self) -> &[u8] {
-        bytemuck::cast_slice(&self.data)
+        match &self.data {
+            ContenuImage::Rgba(p) => bytemuck::cast_slice(p),
+            ContenuImage::Yuv(_) => &[],
+        }
     }
 }
 
@@ -284,6 +336,8 @@ struct VideoStream {
     scale_plage: i32,
     /// `SWS_ACCURATE_RND` dans le contexte swscale courant (voir `arrondi_precis`).
     scale_precis: bool,
+    /// Dernier chemin d'affichage journalisé : 0 inconnu, 1 RGBA (CPU), 2 YUV (GPU).
+    chemin_affichage: u8,
     /// Décodage matériel DEMANDÉ pour ce flux (décodeur ouvert avec le périphérique
     /// VA-API) — ce n'est pas encore une preuve d'usage.
     hw_requested: bool,
@@ -685,6 +739,10 @@ pub struct VideoPlayer {
     current_position_ms: u64,
     total_duration_ms: u64,
     last_frame_dims: (u32, u32),
+    /// Conversion couleur confiée au GPU quand l'image s'y prête (`chemin_yuv`). Posé par
+    /// l'interface seulement (réglage `video.rendu_yuv` ET convertisseur OpenGL prêt) : `--bench`,
+    /// `--dump-frame` et tout lecteur sans fenêtre restent en RGBA.
+    rendu_yuv: bool,
     fps: f32,
     /// Frames vidéo décodées en attente d'affichage
     pending_video: VecDeque<VideoFrame>,
@@ -880,6 +938,7 @@ impl VideoPlayer {
             current_position_ms: 0,
             total_duration_ms: 0,
             last_frame_dims: (0, 0),
+            rendu_yuv: false,
             fps: 30.0,
             pending_video: VecDeque::new(),
             queued_video_packets: VecDeque::new(),
@@ -948,6 +1007,15 @@ impl VideoPlayer {
     /// Active/désactive la réduction d'échelle par le GPU, **immédiatement** pour
     /// le flux en cours (aucun rechargement nécessaire : le drapeau est lu à chaque
     /// image). C'est ce que fait la case à cocher des préférences.
+    /// Autorise (ou non) le chemin YUV : les images suivantes sont converties par le GPU quand
+    /// elles s'y prêtent (`chemin_yuv`), sinon par le CPU comme avant.
+    pub fn set_rendu_yuv(&mut self, actif: bool) {
+        if self.rendu_yuv != actif {
+            tracing::info!("Conversion couleur par le GPU (rendu YUV) {}", if actif { "autorisée" } else { "coupée" });
+        }
+        self.rendu_yuv = actif;
+    }
+
     pub fn set_gpu_scaling(&mut self, enabled: bool) {
         self.gpu_scaling_enabled = enabled;
         if let Some(vs) = self.video_stream.as_mut() {
@@ -2527,6 +2595,7 @@ impl VideoPlayer {
                         scale_coef: -1,
                         scale_plage: -1,
                         scale_precis: false,
+                        chemin_affichage: 0,
                         hw_requested,
                         hw_active: false,
                         hw_fallback_logged: false,
@@ -3135,6 +3204,7 @@ impl VideoPlayer {
                         if let Some(data) =
                             scale_frame_to_rgba(
                                 vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
+                                self.rendu_yuv,
                             )
                         {
                             self.last_frame_dims = dims;
@@ -3208,6 +3278,7 @@ impl VideoPlayer {
                     if let Some(data) =
                         scale_frame_to_rgba(
                             vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
+                            self.rendu_yuv,
                         )
                     {
                         self.last_frame_dims = dims;
@@ -3702,6 +3773,8 @@ impl VideoPlayer {
             self.display_target = (0, 0);
         }
         self.state = PlayerState::Paused;
+        // Les pixels sont lus par le CPU (PNG, bandes noires) : jamais d'image YUV ici.
+        let yuv_avant = std::mem::replace(&mut self.rendu_yuv, false);
         if position_ms > 0 {
             let _ = self.seek(position_ms);
         }
@@ -3710,6 +3783,8 @@ impl VideoPlayer {
         let mut derniere = None;
         for _ in 0..64 {
             match self.pump_video_frame() {
+                // Image décodée avant la coupure (file non vidée sans saut) : écartée.
+                Some(frame) if matches!(frame.data, ContenuImage::Yuv(_)) => continue,
                 Some(frame) => {
                     let atteinte = frame.pts_ms + 1 >= position_ms;
                     derniere = Some(frame);
@@ -3720,6 +3795,7 @@ impl VideoPlayer {
                 None => break,
             }
         }
+        self.rendu_yuv = yuv_avant;
         derniere
     }
 
@@ -7339,7 +7415,8 @@ unsafe fn scale_frame_to_rgba(
     filters_description: &str,
     gpu_filters: Option<&str>,
     dims_out: &mut (u32, u32),
-) -> Option<Vec<egui::Color32>> {
+    yuv_permis: bool,
+) -> Option<ContenuImage> {
     // Taille de réduction souhaitée, calculée AVANT le rapatriement : c'est elle
     // qui permet de faire la réduction dans le GPU plutôt qu'après la copie.
     let (cible_w, cible_h) = {
@@ -7522,6 +7599,42 @@ unsafe fn scale_frame_to_rgba(
     // (185,34,40)).
     let (coef, plage_src) = couleur_effective(frame, source, couleur);
 
+    // --- Chemin YUV (étape 1 de `docs/ETUDE-RENDU-YUV.md`) : sans filtre CPU ni redimensionnement
+    // CPU, les plans 8 bits partent tels quels et le GPU fait la conversion (même matrice, même
+    // plage). Tout autre cas garde la conversion RGBA par swscale ci-dessous.
+    let filtres_cpu = !filters_description.is_empty() && !filtres_faits_par_gpu;
+    let choix = chemin_yuv(yuv_permis, src_format, width == dw && height == dh, filtres_cpu);
+    let plans = choix.and_then(|f| copier_plans(source, f, width, height).map(|p| (f, p)));
+    let chemin = if plans.is_some() { 2 } else { 1 };
+    if vs.chemin_affichage != chemin {
+        vs.chemin_affichage = chemin;
+        tracing::info!(
+            "Chemin d'affichage : {} ({}x{}, {:?})",
+            if chemin == 2 { "conversion couleur par le GPU (YUV)" } else { "conversion couleur par le CPU (RGBA)" },
+            width, height, src_format
+        );
+    }
+    if let Some((format, plans)) = plans {
+        if !transferred.is_null() {
+            let mut tmp = transferred;
+            av_frame_free(&mut tmp);
+        }
+        if !filtered.is_null() {
+            let mut tmp = filtered;
+            av_frame_free(&mut tmp);
+        }
+        dims_out.0 = width as u32;
+        dims_out.1 = height as u32;
+        return Some(ContenuImage::Yuv(ImageYuv {
+            format,
+            largeur: width as u32,
+            hauteur: height as u32,
+            coef,
+            plage_complete: plage_src == 1,
+            plans,
+        }));
+    }
+
     let precis = arrondi_precis(width == dw && height == dh, filters_description, bits_du_format(src_format));
 
     // Le format d'entrée peut changer en cours de flux (ou être NV12 après un
@@ -7615,7 +7728,56 @@ unsafe fn scale_frame_to_rgba(
 
     dims_out.0 = dw as u32;
     dims_out.1 = dh as u32;
-    Some(buffer)
+    Some(ContenuImage::Rgba(buffer))
+}
+
+/// Le format YUV à confier au GPU, ou `None` pour la conversion RGBA par swscale.
+///
+/// Seulement : chemin autorisé (réglage + convertisseur OpenGL prêt), **aucun filtre CPU** (ils
+/// travaillent avant la conversion et peuvent sortir du RVB : `colorlevels`, shaders de pixels,
+/// HDR), **aucun redimensionnement CPU** (la réduction faite par `scale_vaapi` est permise : elle
+/// rend déjà la taille finale), et un format 8 bits 4:2:0 connu (NV12, YUV420P, YUVJ420P). Une source de plus de 8 bits
+/// garde le chemin RGBA (tramage, `arrondi_precis`).
+fn chemin_yuv(permis: bool, format: AVPixelFormat, meme_taille: bool, filtres_cpu: bool) -> Option<FormatYuv> {
+    if !permis || !meme_taille || filtres_cpu {
+        return None;
+    }
+    match format {
+        AVPixelFormat::AV_PIX_FMT_NV12 => Some(FormatYuv::Nv12),
+        // YUVJ420P : même disposition, plage complète (`couleur_effective` la donne déjà).
+        AVPixelFormat::AV_PIX_FMT_YUV420P | AVPixelFormat::AV_PIX_FMT_YUVJ420P => Some(FormatYuv::Yuv420p),
+        _ => None,
+    }
+}
+
+/// Recopie les plans d'une image 8 bits 4:2:0 en un tampon compact (lignes sans marge). `None`
+/// si un plan manque ou si une ligne est inversée (`linesize` négatif) : swscale prend alors
+/// le relais.
+unsafe fn copier_plans(source: *const AVFrame, format: FormatYuv, largeur: i32, hauteur: i32) -> Option<Vec<u8>> {
+    if largeur <= 0 || hauteur <= 0 {
+        return None;
+    }
+    let (l, h) = (largeur as usize, hauteur as usize);
+    let (cl, ch) = (l.div_ceil(2), h.div_ceil(2));
+    let mut tampon = Vec::with_capacity(ImageYuv::octets_attendus(format, largeur as u32, hauteur as u32));
+    let copier = |tampon: &mut Vec<u8>, plan: usize, octets_ligne: usize, lignes: usize| -> bool {
+        let data = (*source).data[plan];
+        let pas = (*source).linesize[plan];
+        if data.is_null() || pas < octets_ligne as c_int {
+            return false;
+        }
+        for y in 0..lignes {
+            let ligne = std::slice::from_raw_parts(data.add(y * pas as usize), octets_ligne);
+            tampon.extend_from_slice(ligne);
+        }
+        true
+    };
+    let ok = copier(&mut tampon, 0, l, h)
+        && match format {
+            FormatYuv::Nv12 => copier(&mut tampon, 1, 2 * cl, ch),
+            FormatYuv::Yuv420p => copier(&mut tampon, 1, cl, ch) && copier(&mut tampon, 2, cl, ch),
+        };
+    ok.then_some(tampon)
 }
 
 /// Décode une AVFrame audio et ajoute les échantillons f32 entrelacés à `out`.
@@ -7978,6 +8140,51 @@ mod tests_echelle {
             assert_eq!(bits_du_format(AVPixelFormat::AV_PIX_FMT_YUV420P), 8);
             assert_eq!(bits_du_format(AVPixelFormat::AV_PIX_FMT_YUV420P10LE), 10);
             assert_eq!(bits_du_format(AVPixelFormat::AV_PIX_FMT_P010LE), 10);
+        }
+    }
+
+    #[test]
+    fn chemin_yuv_seulement_sans_filtre_ni_redimensionnement_cpu() {
+        use AVPixelFormat::*;
+        assert_eq!(chemin_yuv(true, AV_PIX_FMT_NV12, true, false), Some(FormatYuv::Nv12));
+        assert_eq!(chemin_yuv(true, AV_PIX_FMT_YUV420P, true, false), Some(FormatYuv::Yuv420p));
+        assert_eq!(chemin_yuv(true, AV_PIX_FMT_YUVJ420P, true, false), Some(FormatYuv::Yuv420p));
+        // Réglage coupé ou convertisseur absent.
+        assert_eq!(chemin_yuv(false, AV_PIX_FMT_NV12, true, false), None);
+        // Filtre CPU (réglages d'image, colorlevels, shaders, HDR) : jamais perdu.
+        assert_eq!(chemin_yuv(true, AV_PIX_FMT_NV12, true, true), None);
+        // Réduction par swscale : elle reste sur le CPU.
+        assert_eq!(chemin_yuv(true, AV_PIX_FMT_YUV420P, false, false), None);
+        // Sources de plus de 8 bits, RVB, 4:4:4 : chemin RGBA.
+        for f in [AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE, AV_PIX_FMT_RGBA, AV_PIX_FMT_YUV444P] {
+            assert_eq!(chemin_yuv(true, f, true, false), None, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn plans_copies_sans_marge() {
+        unsafe {
+            let f = av_frame_alloc();
+            (*f).format = AVPixelFormat::AV_PIX_FMT_YUV420P as c_int;
+            (*f).width = 5;
+            (*f).height = 3;
+            assert!(av_frame_get_buffer(f, 32) >= 0);
+            for p in 0..3 {
+                let (l, h) = if p == 0 { (5, 3) } else { (3, 2) };
+                for y in 0..h {
+                    for x in 0..l {
+                        *(*f).data[p].add(y * (*f).linesize[p] as usize + x) = (p * 100 + y * 10 + x) as u8;
+                    }
+                }
+            }
+            let v = copier_plans(f, FormatYuv::Yuv420p, 5, 3).unwrap();
+            assert_eq!(v.len(), ImageYuv::octets_attendus(FormatYuv::Yuv420p, 5, 3));
+            assert_eq!(&v[..5], &[0, 1, 2, 3, 4]);
+            assert_eq!(&v[5..10], &[10, 11, 12, 13, 14]);
+            assert_eq!(&v[15..18], &[100, 101, 102]);
+            assert_eq!(&v[21..24], &[200, 201, 202]);
+            let mut f2 = f;
+            av_frame_free(&mut f2);
         }
     }
 
@@ -8493,7 +8700,7 @@ mod tests_file_images_pretes {
     use super::*;
 
     fn image(octets: usize, pts_ms: u64, generation: u64) -> VideoFrame {
-        VideoFrame { data: vec![egui::Color32::TRANSPARENT; octets.div_ceil(4)], width: 1, height: 1, pts_ms, generation }
+        VideoFrame { data: ContenuImage::Rgba(vec![egui::Color32::TRANSPARENT; octets.div_ceil(4)]), width: 1, height: 1, pts_ms, generation }
     }
 
     #[test]

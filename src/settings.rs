@@ -1118,6 +1118,22 @@ fn dessiner_video(app: &mut App, ui: &mut egui::Ui) {
             app.player.set_gpu_scaling(gpu);
             let _ = app.config.save();
         }
+        let mut yuv = app.config.video.rendu_yuv;
+        if ui
+            .checkbox(&mut yuv, "Conversion couleur par le GPU (YUV)")
+            .on_hover_text(
+                "Sans filtre d'image ni réduction par le processeur, l'image décodée (YUV 8 bits) \
+                 est envoyée telle quelle à la carte graphique, qui la convertit en couleurs : \
+                 2,7 fois moins d'octets par image et plus de conversion sur le processeur. \
+                 Les filtres, les shaders, le HDR et les sources 10 bits gardent la conversion \
+                 par le processeur. Décochez pour toujours convertir par le processeur.",
+            )
+            .changed()
+        {
+            app.config.video.rendu_yuv = yuv;
+            app.appliquer_rendu_yuv();
+            let _ = app.config.save();
+        }
         let mut scaling = app.config.video.scaling_method.clone();
         ligne(ui, "grille_echelle", "Méthode", |ui| {
             egui::ComboBox::from_id_salt("choix_echelle")
@@ -3440,6 +3456,7 @@ fn video_modifiee(app: &App) -> bool {
     let a = &app.config.video;
     a.hardware_decoding != d.hardware_decoding
         || a.gpu_scaling != d.gpu_scaling
+        || a.rendu_yuv != d.rendu_yuv
         || a.scaling_method != d.scaling_method
         || a.sharpen != d.sharpen
         || a.rotate != d.rotate

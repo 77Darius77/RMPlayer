@@ -122,6 +122,10 @@ pub struct App {
     video_texture: Option<egui::TextureHandle>,
     /// `VideoRenderer::generation` de l'image déjà envoyée dans `video_texture`.
     video_texture_generation: u64,
+    /// Contexte OpenGL d'eframe (moteur glow) : `None` sous un autre moteur.
+    gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    /// Conversion YUV → RVB par le GPU (`rendu_yuv.rs`) ; `None` si indisponible ou refusée.
+    convertisseur: Option<crate::rendu_yuv::ConvertisseurYuv>,
     /// Table des raccourcis effective (défauts + personnalisation).
     pub(crate) raccourcis: TableauRaccourcis,
     /// Piste de sous-titres choisie à la main, par média (si `subtitles.remember_track`).
@@ -896,6 +900,8 @@ impl App {
             frame_counter: 0,
             video_texture: None,
             video_texture_generation: 0,
+            gl: None,
+            convertisseur: None,
             raccourcis,
             pistes_choisies: crate::pistes::PistesChoisies::load(),
             signets: crate::signets::Signets::load(),
@@ -1087,7 +1093,7 @@ impl App {
         if self.config.playback.noter_recent(path) {
             let _ = self.config.save();
         }
-        self.renderer.update_frame(vec![], 0, 0);
+        self.renderer.effacer();
         if self.config.subtitles.auto_load {
             self.subtitles = SubtitleManager::new();
             self.subtitles.set_encodage(&self.config.subtitles.encoding);
@@ -1156,6 +1162,82 @@ impl App {
         }
     }
 
+    /// Branche le contexte OpenGL d'eframe et prépare la conversion YUV par le GPU. Sans contexte
+    /// (autre moteur) ou si le convertisseur est refusé, le lecteur garde la conversion RGBA.
+    pub fn brancher_gl(&mut self, gl: Option<std::sync::Arc<eframe::glow::Context>>) {
+        self.convertisseur = None;
+        self.gl = gl;
+        if let Some(gl) = self.gl.clone() {
+            match crate::rendu_yuv::ConvertisseurYuv::nouveau(gl) {
+                Ok(c) => self.convertisseur = Some(c),
+                Err(e) => tracing::warn!("Rendu YUV indisponible ({e}) — conversion couleur par le CPU"),
+            }
+        }
+        self.appliquer_rendu_yuv();
+    }
+
+    /// Applique le réglage `video.rendu_yuv` au lecteur (seulement si le convertisseur est prêt).
+    pub fn appliquer_rendu_yuv(&mut self) {
+        let actif = self.config.video.rendu_yuv && self.convertisseur.is_some();
+        self.player.set_rendu_yuv(actif);
+    }
+
+    /// Texture egui de l'image courante : RGBA téléversée par egui, ou YUV converti par le GPU dans
+    /// la texture native du convertisseur. Dans les deux cas, téléversement seulement si une
+    /// NOUVELLE image est arrivée (la fenêtre se redessine bien plus souvent que la vidéo ne
+    /// change : survol, OSD, 60 Hz contre 24 i/s).
+    fn texture_video(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) -> Option<egui::TextureId> {
+        let generation = self.renderer.generation();
+        if let Some(img) = self.renderer.yuv() {
+            let conv = self.convertisseur.as_mut()?;
+            if conv.generation != generation {
+                if let Err(e) = conv.convertir(&img) {
+                    // Ne plus produire de YUV : les images suivantes repassent en RGBA.
+                    tracing::warn!("Rendu YUV refusé ({e}) — retour à la conversion par le CPU");
+                    self.convertisseur = None;
+                    self.appliquer_rendu_yuv();
+                    return None;
+                }
+                conv.generation = generation;
+            }
+            if conv.texture_id.is_none() {
+                conv.texture_id = Some(frame.register_native_glow_texture(conv.texture_sortie()));
+            }
+            return conv.texture_id;
+        }
+        let image = self.renderer.image()?;
+        // `image` est une `Arc` : aucune recopie des pixels ici.
+        let tex_size = image.size;
+        let handle = match &mut self.video_texture {
+            Some(h) if h.size() == tex_size => {
+                if self.video_texture_generation != generation {
+                    h.set(image, egui::TextureOptions::default());
+                    self.video_texture_generation = generation;
+                }
+                h.clone()
+            }
+            _ => {
+                let h = ctx.load_texture("video_frame", image, egui::TextureOptions::default());
+                self.video_texture = Some(h.clone());
+                self.video_texture_generation = generation;
+                h
+            }
+        };
+        Some(handle.id())
+    }
+
+    /// L'image YUV affichée, relue en RGBA dans la texture du convertisseur.
+    fn rgba_yuv_affichee(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let img = self.renderer.yuv()?;
+        let generation = self.renderer.generation();
+        let conv = self.convertisseur.as_mut()?;
+        if conv.generation != generation {
+            conv.convertir(&img).ok()?;
+            conv.generation = generation;
+        }
+        conv.lire_rgba()
+    }
+
     /// Enregistre l'image courante en PNG dans le dossier de captures.
     fn take_screenshot(&mut self) {
         let position = self.player.current_position_ms();
@@ -1178,13 +1260,17 @@ impl App {
         let (w, h, pixels) = match natif {
             Some(image) => image,
             None => {
-                let Some(image) = self.renderer.image() else {
+                if let Some(image) = self.renderer.image() {
+                    let (w, h) = (image.size[0] as u32, image.size[1] as u32);
+                    // Alpha opaque : les octets de `Color32` sont le RGBA attendu par l'encodeur.
+                    (w, h, bytemuck::cast_slice::<egui::Color32, u8>(&image.pixels).to_vec())
+                } else if let Some(image) = self.rgba_yuv_affichee() {
+                    // Image convertie par le GPU : relue dans sa texture (ce qui est affiché).
+                    image
+                } else {
                     self.status_message = Some("Capture impossible : aucune image affichée".to_string());
                     return;
-                };
-                let (w, h) = (image.size[0] as u32, image.size[1] as u32);
-                // Alpha opaque : les octets de `Color32` sont le RGBA attendu par l'encodeur.
-                (w, h, bytemuck::cast_slice::<egui::Color32, u8>(&image.pixels).to_vec())
+                }
             }
         };
 
@@ -3259,7 +3345,7 @@ impl MesureTours {
 }
 
 impl App {
-    fn update_tour(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update_tour(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Demande de plein écran différée : `--fullscreen` arrive trop tôt pour
         // pouvoir envoyer une commande au viewport, et la sortie du plein écran doit
         // être confirmée au gestionnaire de fenêtres (elle ne l'était pas : Échap
@@ -4638,36 +4724,10 @@ impl App {
                     });
                 });
             } else {
-                if let Some(image) = self.renderer.image() {
+                if let Some(texture_id) = self.texture_video(ctx, frame) {
                     let (width, height) = self.renderer.get_dimensions();
                     if width > 0 && height > 0 {
-                        let generation = self.renderer.generation();
                         {
-                            // Réutilise la texture GPU si les dimensions n'ont pas changé, et ne
-                            // la téléverse que si une NOUVELLE image est arrivée : la fenêtre se
-                            // redessine bien plus souvent que la vidéo ne change (survol, OSD,
-                            // 60 Hz contre 24 i/s), et chaque envoi coûtait ~33 Mo en 4K.
-                            // `image` est une `Arc` : aucune recopie des pixels ici.
-                            let tex_size = [width as usize, height as usize];
-                            let handle = match &mut self.video_texture {
-                                Some(h) if h.size() == tex_size => {
-                                    if self.video_texture_generation != generation {
-                                        h.set(image, egui::TextureOptions::default());
-                                        self.video_texture_generation = generation;
-                                    }
-                                    h.clone()
-                                }
-                                _ => {
-                                    let h = ctx.load_texture(
-                                        "video_frame",
-                                        image,
-                                        egui::TextureOptions::default(),
-                                    );
-                                    self.video_texture = Some(h.clone());
-                                    self.video_texture_generation = generation;
-                                    h
-                                }
-                            };
 
                             // Mise à l'échelle pour occuper l'espace disponible en
                             // conservant le rapport d'aspect (comme un lecteur vidéo).
@@ -4725,7 +4785,7 @@ impl App {
                                 );
 
                                 let sized_texture =
-                                    egui::load::SizedTexture::new(handle.id(), disp);
+                                    egui::load::SizedTexture::new(texture_id, disp);
                                 // `Sense::click()` est INDISPENSABLE : sans lui, l'image
                                 // n'est qu'un décor survolé, et ni le clic droit (menu
                                 // contextuel), ni le double-clic, ni le clic du milieu ne
