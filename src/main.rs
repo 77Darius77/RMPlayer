@@ -40,7 +40,57 @@ mod tray;
 
 use std::path::PathBuf;
 
+/// Seuils de l'allocateur glibc, posés avant la création de tout fil.
+///
+/// **Cause mesurée (2026-12-12)** : presque tous les défauts de page du lecteur venaient du fil
+/// `rmplayer-decodage`. À chaque image, glibc rendait au système le haut du tas de ce fil (élagage
+/// automatique : seuil dynamique, ~2 × le seuil mmap) puis le redemandait aussitôt pour les tampons
+/// temporaires (rapatriement VA-API, image RGBA), d'où ~1 000 à 2 000 défauts par image. Sur 20 s
+/// dans une fenêtre 3840×2160 : 4K 988 000 → ~49 000 défauts, 1080p 217 000 → ~21 700, CPU du fil
+/// de décodage 16,0 → 15,7 s (4K), pour ~+30 Mo de pic mémoire en 4K. Garder nos propres tampons
+/// (piscine) ne corrigeait rien : l'élagage frappait alors les autres allocations.
+///
+/// Un `GLIBC_TUNABLES` qui fixe déjà l'un de ces seuils est respecté. Rend un résumé à journaliser
+/// (le journal n'est pas encore initialisé ici).
+fn regler_allocateur() -> String {
+    #[cfg(target_env = "gnu")]
+    {
+        const MO: libc::c_int = 1024 * 1024;
+        let tunables = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
+        let mut faits = Vec::new();
+        if !tunables.contains("malloc.trim_threshold") {
+            // SAFETY : mallopt ne fait que régler des paramètres de l'allocateur ; aucun fil
+            // n'existe encore.
+            let ok = unsafe { libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * MO) } == 1;
+            faits.push(format!("trim_threshold=256 Mo{}", if ok { "" } else { " (refusé)" }));
+        }
+        if !tunables.contains("malloc.mmap_threshold") {
+            // 64 Mo garde une image RGBA 4K (33 Mo) dans le tas ; glibc borne ce seuil à la moitié
+            // de la taille maximale d'un tas de fil (32 Mio par défaut) : repli sur 32 Mio.
+            let mut ok = unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * MO) } == 1;
+            let mut valeur = 64;
+            if !ok {
+                ok = unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 32 * MO) } == 1;
+                valeur = 32;
+            }
+            faits.push(format!("mmap_threshold={} Mo{}", valeur, if ok { "" } else { " (refusé)" }));
+        }
+        if faits.is_empty() {
+            "GLIBC_TUNABLES fixe déjà les seuils".to_string()
+        } else {
+            faits.join(", ")
+        }
+    }
+    #[cfg(not(target_env = "gnu"))]
+    {
+        "allocateur non glibc, inchangé".to_string()
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Avant toute création de fil : les arènes des fils héritent de ces réglages.
+    let allocateur = regler_allocateur();
+
     // Reprise des données de l'ancien nom (KPlayer) : avant tout accès à la configuration.
     migration::migrer_donnees();
 
@@ -69,6 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| "rmplayer=info,wgpu=warn".into())
         )
         .init();
+    tracing::info!("Allocateur : {}", allocateur);
 
     // Option --fullscreen : démarrer directement en plein écran
     let start_fullscreen = std::env::args().any(|a| a == "--fullscreen" || a == "-f");
