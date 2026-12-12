@@ -20,6 +20,32 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub pts_ms: u64,
+    /// Génération du lecteur (`VideoPlayer::generation`) au moment du décodage : une image décodée
+    /// avant un saut, un changement de média ou un arrêt est périmée et n'est jamais affichée.
+    pub generation: u64,
+}
+
+impl VideoFrame {
+    /// Mémoire occupée par les pixels de l'image. **Seul** endroit qui connaît la forme du tampon :
+    /// le plafond de la file d'images prêtes passe par ici.
+    pub fn octets(&self) -> usize {
+        std::mem::size_of_val(self.data.as_slice())
+    }
+}
+
+/// Vrai si la file d'images prêtes est pleine : `IMAGES_PRETES_MAX` images, ou
+/// `IMAGES_PRETES_OCTETS_MAX` octets. Une file vide n'est jamais pleine (une image plus grosse que
+/// le plafond passe quand même, seule).
+pub fn file_images_pleine(file: &VecDeque<VideoFrame>) -> bool {
+    file.len() >= IMAGES_PRETES_MAX
+        || file.iter().map(VideoFrame::octets).sum::<usize>() >= IMAGES_PRETES_OCTETS_MAX
+}
+
+/// Retire de la file les images d'une autre génération que `generation` ; renvoie leur nombre.
+pub fn retirer_images_perimees(file: &mut VecDeque<VideoFrame>, generation: u64) -> usize {
+    let avant = file.len();
+    file.retain(|f| f.generation == generation);
+    avant - file.len()
 }
 
 /// Une piste audio ou de sous-titres présente dans le conteneur.
@@ -529,6 +555,9 @@ const MAX_PENDING_VIDEO: usize = 24;
 /// absorber un paquet lent sans que l'interface manque d'image, et bornent la mémoire (une image
 /// RGBA pèse 8 Mo en 1080p, 33 Mo en 4K).
 pub const IMAGES_PRETES_MAX: usize = 3;
+/// Plafond mémoire de la même file (~100 Mo) : trois images 4K RGBA (33 Mo chacune) y tiennent,
+/// une image plus grande (8K) y reste seule.
+pub const IMAGES_PRETES_OCTETS_MAX: usize = 100 * 1024 * 1024;
 /// Avance média maximale (ms) de l'image décodée sur l'image **affichée**.
 /// Mesurée sur la position affichée et non sur l'horloge : quand l'horloge audio
 /// se bloque, c'est précisément le moment où il faut continuer à alimenter le
@@ -2920,7 +2949,9 @@ impl VideoPlayer {
         if self.format_context.is_none() || self.flux_en_panne() {
             return false;
         }
-        if self.pending_video.len() >= IMAGES_PRETES_MAX {
+        // Purge explicite : une image décodée avant le dernier saut ou chargement ne sert plus.
+        retirer_images_perimees(&mut self.pending_video, self.generation);
+        if file_images_pleine(&self.pending_video) {
             return false;
         }
         let travail = if let Some(pkt) = self.queued_video_packets.pop_front() {
@@ -2980,6 +3011,9 @@ impl VideoPlayer {
             return None;
         }
         while let Some(frame) = self.pending_video.pop_front() {
+            if frame.generation != self.generation {
+                continue; // décodée avant un saut ou un changement de média : périmée
+            }
             if self.accept_pts(frame.pts_ms) && self.accept_for_display(frame.pts_ms) {
                 self.current_position_ms = frame.pts_ms;
                 return Some(frame);
@@ -2991,6 +3025,11 @@ impl VideoPlayer {
     /// Nombre d'images décodées en attente d'affichage.
     pub fn images_pretes(&self) -> usize {
         self.pending_video.len()
+    }
+
+    /// Vrai si la file d'images prêtes est pleine (nombre ou octets, `file_images_pleine`).
+    pub fn file_images_pleine(&self) -> bool {
+        file_images_pleine(&self.pending_video)
     }
 
     /// Range un paquet vidéo en attente de décodage (copie par comptage de
@@ -3092,6 +3131,7 @@ impl VideoPlayer {
                                 width: dims.0,
                                 height: dims.1,
                                 pts_ms,
+                                generation: self.generation,
                             });
                         }
                     }
@@ -3164,6 +3204,7 @@ impl VideoPlayer {
                             width: dims.0,
                             height: dims.1,
                             pts_ms,
+                            generation: self.generation,
                         });
                     }
                 }
@@ -8354,3 +8395,64 @@ mod tests_langues {
     }
 }
 
+
+#[cfg(test)]
+mod tests_file_images_pretes {
+    use super::*;
+
+    fn image(octets: usize, pts_ms: u64, generation: u64) -> VideoFrame {
+        VideoFrame { data: vec![0; octets], width: 1, height: 1, pts_ms, generation }
+    }
+
+    #[test]
+    fn la_file_est_pleine_a_trois_images() {
+        let mut file = VecDeque::new();
+        for i in 0..IMAGES_PRETES_MAX {
+            assert!(!file_images_pleine(&file), "pleine trop tôt ({} images)", i);
+            file.push_back(image(1024, i as u64, 0));
+        }
+        assert!(file_images_pleine(&file));
+    }
+
+    #[test]
+    fn la_file_est_pleine_au_plafond_en_octets() {
+        let mut file = VecDeque::new();
+        // Une file vide n'est jamais pleine, même pour une image plus grosse que le plafond.
+        assert!(!file_images_pleine(&file));
+        file.push_back(image(IMAGES_PRETES_OCTETS_MAX / 2, 0, 0));
+        assert!(!file_images_pleine(&file), "deux images seulement, sous le plafond");
+        file.push_back(image(IMAGES_PRETES_OCTETS_MAX / 2, 40, 0));
+        assert!(file_images_pleine(&file), "plafond en octets atteint avec deux images");
+        let mut seule = VecDeque::new();
+        seule.push_back(image(IMAGES_PRETES_OCTETS_MAX + 1, 0, 0));
+        assert!(file_images_pleine(&seule), "une image 8K reste seule");
+    }
+
+    #[test]
+    fn la_taille_d_une_image_est_celle_de_ses_pixels() {
+        assert_eq!(image(3840 * 2160 * 4, 0, 0).octets(), 3840 * 2160 * 4);
+        // Trois images 4K tiennent sous le plafond : c'est le plafond en nombre qui joue.
+        assert!(3 * 3840 * 2160 * 4 < IMAGES_PRETES_OCTETS_MAX);
+    }
+
+    #[test]
+    fn les_images_d_une_generation_perimee_sont_retirees() {
+        let mut file: VecDeque<VideoFrame> =
+            [image(4, 0, 6), image(4, 40, 7), image(4, 80, 6), image(4, 120, 7)].into();
+        assert_eq!(retirer_images_perimees(&mut file, 7), 2);
+        assert_eq!(file.iter().map(|f| f.pts_ms).collect::<Vec<_>>(), vec![40, 120]);
+    }
+
+    #[test]
+    fn l_interface_ne_prend_jamais_une_image_perimee() {
+        let mut lecteur = VideoPlayer::new(crate::config::Config::default());
+        lecteur.state = PlayerState::Playing;
+        let g = lecteur.generation();
+        lecteur.pending_video.push_back(image(4, 1000, g.wrapping_sub(1)));
+        lecteur.pending_video.push_back(image(4, 2000, g));
+        let f = lecteur.pump_video_ready().expect("l'image de la génération courante");
+        assert_eq!((f.pts_ms, f.generation), (2000, g));
+        assert_eq!(lecteur.current_position_ms(), 2000, "position = image affichée");
+        assert!(lecteur.pump_video_ready().is_none());
+    }
+}

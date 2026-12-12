@@ -74,6 +74,7 @@ Contreparties assumées, vérifiées : le filtre du pilote est plus doux que Lan
 | **Saut en pause, pistes audio** (s.37) | l'image suit un saut même en pause ; piste audio choisie par priorités de langues, commentaires écartés, `Ctrl+J` | `verif-saut-pause` 5/5, `verif-audio-pistes` 11/11 |
 | **Sortie audio** (s.37) | les vraies sorties PipeWire par leur nom, changement en cours de lecture (menu, préférences, `Ctrl+Maj+J`) | `verif-peripheriques` 17/17 |
 | **Fenêtres détachables** (s.37) | Préférences, Statistiques, Aide, À propos en vraies fenêtres système, mémorisées | `verif-fenetres-detachables` 24/24 |
+| **Décodage hors du fil UI** (2026-12-12, branche `decodage-hors-ui`) | le fil `rmplayer-decodage` décode un paquet à la fois et entretient l'audio ; l'interface ne fait que prendre une image prête (file de 3 images / ~100 Mo, images d'une génération périmée jetées) ; flux cpal dans le fil `rmplayer-audio`. **Le verrou du lecteur est tenu pendant tout un tour d'`update()`** (piège 141). Tour d'interface max pendant des sauts : **2 572 → 25 ms en 4K**, 1 107 → 11 ms en 1080p. Limite : une lecture réseau bloquée tient encore le verrou | 223 tests unitaires, bancs saut/audio/boucle/modes/réseau/périphériques ; §3 de `docs/AVANCEMENT.md` |
 | **Renommage RMPlayer** (s.37) | binaire `rmplayer`, MPRIS, dossiers `~/.config/rmplayer` ; l'ancien dossier `kplayer` est copié au premier lancement ; dépôt GitHub | `verif-migration` 7/7 |
 
 Réglages : `interface.window_pos/size/maximized`, `playback.shuffle`. Outils :
@@ -109,7 +110,10 @@ externe.
 7. **Deux suites de vérification en parallèle rendent des résultats faux sans le dire** : un
    banc qui capture l'écran mesure la fenêtre de l'autre. `tout-verifier.sh` prend un verrou.
 
-Les **128 pièges**, avec le détail de chacun, sont en **§4 de `docs/AVANCEMENT.md`** — c'est la
+Depuis le fil de décodage, un huitième : **ne jamais reprendre le verrou du lecteur dans
+l'interface** — il est pris une fois par tour d'`update()`, tout passe par `self.player` (piège 141).
+
+Les **141 pièges**, avec le détail de chacun, sont en **§4 de `docs/AVANCEMENT.md`** — c'est la
 seule section longue qu'il vaut la peine de parcourir avant d'écrire du code.
 
 ## Où lire quoi (uniquement sur question précise)

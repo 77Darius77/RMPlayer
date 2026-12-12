@@ -9,8 +9,8 @@
 //!
 //! - le fil **`rmplayer-decodage`** boucle : il prend le verrou, entretient l'audio
 //!   (`tick_audio`, en lecture), décode **un seul paquet** si la file d'images prêtes n'est pas
-//!   pleine (`pump_video_step`), puis relâche le verrou. Quand il n'a rien à faire, il dort sur
-//!   une variable de condition, avec un délai court pour l'audio ;
+//!   pleine — 3 images ou ~100 Mo — (`pump_video_step`), puis relâche le verrou. Quand il n'a
+//!   rien à faire, il dort sur une variable de condition, avec un délai court pour l'audio ;
 //! - l'**interface** prend le verrou pour la durée d'un tour d'`update()` (voir `Partage`) et ne
 //!   fait que **dépiler** une image déjà décodée quand elle est due (`pump_video_ready`).
 //!
@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use parking_lot::{ArcMutexGuard, Condvar, Mutex, MutexGuard, RawMutex};
 
-use crate::player::{PlayerState, VideoPlayer, IMAGES_PRETES_MAX};
+use crate::player::{PlayerState, VideoPlayer};
 
 /// Sommeil du fil en lecture quand il n'a rien à décoder : assez court pour que le tampon audio
 /// (120 ms par défaut) soit toujours alimenté à temps.
@@ -213,7 +213,7 @@ fn boucle_decodage(lecteur: &Mutex<VideoPlayer>, signaux: &Signaux, repeindre: i
             // change (fin de média → enchaînement de la playlist, erreur de décodage).
             repeint = garde.images_pretes() > avant || garde.state() != etat;
         }
-        if travail && garde.images_pretes() < IMAGES_PRETES_MAX {
+        if travail && !garde.file_images_pleine() {
             // Encore du travail : on cède le verrou (à l'interface si elle l'attend) et on continue.
             MutexGuard::unlock_fair(garde);
         } else {

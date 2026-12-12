@@ -575,6 +575,45 @@ décrites dans `docs/PROCHAINES-FONCTIONS.md` (lots 1 à 6) et mesurées par les
   **modes de lecture** : répétition, lecture continue, aléatoire borné (132), **enceintes** mono → 7.1 (133),
   **shaders de pixels** GLSL mpv (134) et **DVD-Vidéo** (`dvd.rs`, pièges 135 à 138) — chacune avec son banc,
   écrit et vu échouer avant le code.
+- **Étape 1 du chantier « usage professionnel » (2026-12-12, branche `decodage-hors-ui`) : le décodage
+  vidéo sort du fil de l'interface.** Avant, `update()` appelait `tick_audio()` puis `pump_video_frame()`,
+  qui pouvait lire et décoder jusqu'à 512 paquets d'affilée (conversion `sws_scale` comprise) : chaque saut
+  figeait la fenêtre. Ce qui a changé :
+  - **Fil audio** (`audio.rs`) : `cpal::Stream` n'est pas `Send` ; il vit désormais dans le fil
+    `rmplayer-audio`, qui le crée, le garde et le libère (`Drop` de `AudioOutput` : l'émetteur d'arrêt est
+    détruit, puis le fil est joint). Les autres champs étaient déjà des `Arc`.
+  - **Lecteur `Send`** (`player.rs`) : `unsafe impl Send for VideoPlayer` — les pointeurs FFmpeg n'ont pas
+    d'affinité de fil, il suffit qu'un seul fil y touche à la fois, ce que garantit le verrou. Les autres
+    champs ont été vérifiés `Send` à la compilation avant d'écrire la ligne.
+  - **Fil de décodage** (`decodage.rs`, fil `rmplayer-decodage`) : en boucle, il prend le verrou, fait
+    `tick_audio` en lecture, décode **un seul paquet** (`pump_video_step`) si la file d'images prêtes n'est
+    pas pleine, relâche le verrou. Il dort sur un `Condvar` (4 ms en lecture pour l'audio, 20 ms au repos) ;
+    l'interface le réveille quand elle dépile une image ou, en pause, quand elle attend l'image d'un saut
+    (`demander_image`, piège 122) — il demande alors lui-même le redessin, **verrou relâché**. Arrêt :
+    drapeau + `join` dans le `Drop` de `Partage`, qui rend d'abord le verrou.
+  - **File d'images prêtes** (`pending_video`) : 3 images **et** ~100 Mo au plus (`file_images_pleine`, taille
+    d'une image par `VideoFrame::octets`, seul endroit qui connaît la forme du tampon). Chaque image porte la
+    `generation` du lecteur au décodage ; une image périmée (saut, changement de média, arrêt) est purgée par
+    le fil et jamais affichée par l'interface. Les images antérieures à la cible d'un saut sont jetées dès le
+    décodage (`ecarter_images_avant_cible`), sans attendre l'interface.
+  - **Interface** : le bloc « Cadence » ne décode plus ; il prend une image prête quand elle est due
+    (`pump_video_ready` : mêmes contrôles `accept_pts` / `accept_for_display`, position = image **affichée**).
+    `pump_video_frame` reste le chemin de `dump_frame_at` et des bancs sans fenêtre.
+  - **Le verrou est tenu pendant tout un tour d'`update()`** (choix validé par Blaise) : `App::player` est un
+    `decodage::Partage<VideoPlayer>` ; `update()` fait `prendre()` → tour → `rendre()` (cession équitable au
+    fil, `unlock_fair`), et `self.player.xxx()` passe par `Deref` — aucun des ~270 accès de `ui.rs` et
+    `settings.rs` n'a changé. **Raison** : avec un verrou repris à chaque accès, la garde temporaire d'un
+    `if let` / `match` vit jusqu'à la fin du bloc (édition 2021) et un second accès dans le bloc reprendrait
+    le verrou depuis le même fil : interblocage silencieux, dans un menu rarement ouvert (piège 141). Pas de
+    cycle avec egui : le fil de décodage ne l'appelle jamais en tenant le lecteur.
+  - **Mesures** (20 sauts MPRIS, décodage logiciel, Xvfb ; journal debug « Tours d'interface : max … ms »,
+    une ligne par seconde) : tour d'interface le plus long **2 572 → 25 ms en 4K**, **1 107 → 11 ms en
+    1080p**. Lecture continue 4K sans saut : même nombre d'images affichées, sous-alimentations audio 17 s
+    → 0, écart image/son max 112 → 39 ms. Gardes : 223 tests unitaires (dont `tests_file_images_pretes` et
+    les tests de `decodage.rs`), bancs saut / audio / boucle / modes / réseau / périphériques verts.
+  - **Limites** : le fil tient le verrou pendant une lecture réseau bloquée (jusqu'au délai d'interruption)
+    ou un chargement long (fin de média en boucle) — l'interface attend alors au début de son tour, comme
+    avant le chantier. En 4K, un tour peut attendre la fin du paquet en cours (~20-25 ms mesurés).
 
 ---
 
@@ -1349,6 +1388,16 @@ Ces points ont chacun coûté du temps ; ils sont à garder en tête pour toute 
      de suite vertes. Mutation vérifiée : sans le repositionnement du fichier externe dans `seek()`, le banc échoue
      (saut à 1 s : 900 Hz au lieu de 600). **Leçon** : un témoin dont la valeur ne change pas avec l'action testée
      (fréquence constante, sauts) ne prouve pas que l'action a eu lieu — contrôler l'action elle-même.
+141. 🔴 **Ne jamais reprendre le verrou du lecteur dans l'interface tant qu'une garde est vivante.** Depuis le fil
+     de décodage (2026-12-12), le lecteur vit dans un `Mutex` (`decodage::Partage`). L'interface le prend
+     **une fois** au début d'`update()` et le rend à la fin ; tout le code passe par `self.player` (`Deref`).
+     Ne pas ajouter de `lock()` ailleurs dans l'interface : en édition 2021, la garde temporaire de
+     `if let Some(x) = verrou.lock().f() { … }` ou d'un `match` vit jusqu'à la fin du bloc, et un second
+     `lock()` dans le bloc attend… le fil lui-même — gel sans message, seulement quand ce chemin s'exécute.
+     Accéder au lecteur hors de `prendre()`/`rendre()` est signalé par une panique explicite (« lecteur
+     consulté hors de son verrou »), jamais par un accès concurrent. Corollaire côté fil de décodage : ne
+     **jamais** appeler egui (`request_repaint`) en tenant le lecteur — l'interface tient le lecteur pendant
+     ses appels `ctx.*`, ce serait un cycle.
 
 ## 5. Reste à faire
 
@@ -1566,6 +1615,7 @@ Coûts des filtres CPU mesurés (1080p, par image, au-dessus des 11,96 ms) : `eq
 | 2026-10-25 (s.37) | **DVD-Vidéo** : `src/dvd.rs` (IFO, titres, chapitres, `libdvdread` chargée à l'exécution), flux d'un titre pour FFmpeg (AVIO sur les cellules, format MPEG-PS), début de flux et saut corrigés (piège 135), menus *Ouvrir un DVD* et *Titres du DVD*, `--list-dvd` ; `tools/verif-dvd.sh`, `tools/fabrique-dvd.py` |
 | 2026-10-25 (s.37) | 🔴 **DVD : carrés verts avec le décodage matériel** (piège 138) : MPEG-1/2 décodés en logiciel (`vaapi_deconseille`), `verif-dvd` §10 sur le vrai disque (45/45). 🟡 **Recadrage : curseurs sans aimantation** (piège 139) : `curseur_bord` coupe `smart_aim`, tests `tests_curseur_recadrage`. Commits `2440335`, `800efb9`, poussés sur `main` |
 | 2026-10-26 (s.37) | **Recadrage fin** : boutons − / + de 1 px (10 avec Maj) à côté de chaque curseur de bord ; **piste audio externe** (`--audio-file`, fichiers voisins du film en index virtuels 1000+, menu Audio, mémoire par film), `verif-audio-externe` **15/15** (bascule 600→900 Hz mesurée à 5 023 ms pour 5 000 attendus, sauts contrôlés par la position MPRIS, mutation de `seek()` vue échouer), piège 140 ; `verif-haut-parleurs` B2 stabilisé (film 21 → 33 s). Vérifié par bancs ciblés (16 bancs verts, 214 tests unitaires) — **suite complète non rejouée** : ETAT-COURT et DERNIERE-SUITE affichent encore 785/50/210 |
+| 2026-12-12 | **Décodage hors du fil de l'interface** (branche `decodage-hors-ui`) : flux cpal dans le fil `rmplayer-audio`, `VideoPlayer` `Send`, fil `rmplayer-decodage` (un paquet par pas, `Condvar`, demande d'image en pause), file d'images prêtes bornée (3 images / ~100 Mo, `generation` par image), verrou tenu pendant tout le tour d'`update()` (piège 141). Tour d'interface max pendant 20 sauts : 2 572 → 25 ms (4K), 1 107 → 11 ms (1080p). 223 tests, bancs ciblés verts — **suite complète non rejouée** |
 
 ---
 
