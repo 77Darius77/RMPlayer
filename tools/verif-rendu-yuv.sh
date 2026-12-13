@@ -31,6 +31,9 @@
 #  12. bascule en cours de lecture : miroir (filtre CPU) → RGBA et image retournée (le tramage de
 #      libplacebo revient) ; miroir retiré → chemin 10 bits et même image ;
 #  13. capture (touche S) du chemin 10 bits : même taille et écart < 2/255 avec celle du chemin RGBA.
+#  14. teinte du chemin RGBA 10 bits (swscale, `SWS_FULL_CHR_H_INT`) : sans tramage, écart moyen
+#      < 1/255 avec le shader et niveau moyen à 0,5 près (avant la correction : 96,0 contre 97,63,
+#      écart 1,82) ; avec le bruit bleu (libplacebo puis swscale), niveau moyen à 0,5 près.
 #
 # Usage : tools/verif-rendu-yuv.sh [écran]      (défaut : :99)
 set -u
@@ -370,6 +373,25 @@ PY
     fi
 else
     ko "capture 10 bits absente"
+fi
+
+echo "=== 14. Teinte du chemin RGBA 10 bits (swscale) contre le shader ==="
+seance10 deg10.mkv 0 0 Aucun t-rgba-aucun
+cr=$(chemin t-rgba-aucun); e=$(ecart t-aucun t-rgba-aucun)
+set -- $(sauts t-aucun-s.png); ma=$2
+set -- $(sauts t-rgba-aucun-s.png); mra=$2
+set -- $(sauts d9-yuv-s.png); mb=$2
+set -- $(sauts d9-rgba-s.png); mrb=$2
+echo "    sans tramage : chemin $cr, écart moyen $e/255, niveau moyen shader $ma / RGBA $mra ; bruit bleu : shader $mb / RGBA $mrb"
+if [ "$DIX" = 0 ]; then
+    info "R16 indisponible : comparaison avec le shader ignorée"
+elif [ "$cr" = RGBA ] && sous "$e" 1 && python3 -c "
+import sys
+ma, mra, mb, mrb = map(float, sys.argv[1:])
+sys.exit(0 if abs(ma - mra) < 0.5 and abs(mb - mrb) < 0.5 else 1)" "$ma" "$mra" "$mb" "$mrb"; then
+    ok "le chemin RGBA rend la teinte du shader (écart $e, niveaux $ma / $mra, tramés $mb / $mrb)"
+else
+    ko "teinte RGBA : chemin $cr, écart $e, niveaux $ma / $mra, tramés $mb / $mrb"
 fi
 
 echo

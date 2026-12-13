@@ -180,8 +180,19 @@ le HDR reste bloqué par winit, pas par l'affichage.
      lecteur donne une luminance moyenne de **96,0** (avec ou sans libplacebo), le shader **97,63**,
      et `ffmpeg -vf scale=in_range=tv:out_range=pc…` comme `zscale` donnent **97,63** : c'est la
      conversion swscale 10 bits du lecteur qui est basse d'~1,6 niveau, pas le shader. C'est
-     l'essentiel de l'écart de 1,82/255. À examiner à part (touche `couleur_effective` /
-     `sws_setColorspaceDetails` et les bancs qui mesurent le chemin RGBA).
+     l'essentiel de l'écart de 1,82/255. **Corrigé ensuite** (branche `affichage/teinte-10bits`) :
+     ni la plage ni la matrice n'étaient en cause, mais le chemin « par tables » de swscale (Y
+     ramené à un indice 8 bits, tables arrondies par défaut), pris dès que le convertisseur SIMD ne
+     s'applique pas (10 bits, P010, NV12, redimensionnement, `SWS_ACCURATE_RND`). Mesuré sur un
+     dégradé BT.709 limitée → RGBA : écart moyen −1,62 (10 bits, pire −2,57), −1,77 (8 bits avec
+     `SWS_ACCURATE_RND`), −0,48 (8 bits même taille, SIMD) ; avec `SWS_FULL_CHR_H_INT` : +0,006,
+     pire 0,50, comme le shader. Coût sur le chemin par tables ~2,2× (1080p 10 bits 3,6 → 8,0
+     ms/image, P010 4,6 → 10,1, 4K 14,4 → 31,5 ; 8 bits même taille inchangé, 0,47). Option
+     retenue par Blaise (« C ») : `SWS_FULL_CHR_H_INT` pour les seules sources d'origine de plus
+     de 8 bits en SDR (`chroma_pleine`, y compris après l'étage de tramage libplacebo qui rend du
+     8 bits) ; la sortie de l'étage HDR (PQ/HLG) et une source 8 bits redimensionnée par le CPU
+     restent ~1,7 niveau sous la formule, à leur vitesse d'avant. Tests
+     `le_chemin_rgba_*`, banc `verif-rendu-yuv` §14.
    - **Mesure** (`/media/blaise/LINUX_DATA/tmp/yuv10/mesure.sh` : lecture sous Xvfb, fenêtre
      3840×2160, temps CPU sur 15 s, moyenne de 2 passes, contre `cb5944a`, réglages par défaut donc
      bruit bleu) :

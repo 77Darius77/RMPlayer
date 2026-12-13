@@ -460,6 +460,8 @@ struct VideoStream {
     scale_plage: i32,
     /// `SWS_ACCURATE_RND` dans le contexte swscale courant (voir `arrondi_precis`).
     scale_precis: bool,
+    /// `SWS_FULL_CHR_H_INT` dans le contexte swscale courant (voir `chroma_pleine`).
+    scale_chroma_pleine: bool,
     /// Dernier chemin d'affichage journalisé : 0 inconnu, 1 RGBA (CPU), 2 YUV (GPU).
     chemin_affichage: u8,
     /// Décodage matériel DEMANDÉ pour ce flux (décodeur ouvert avec le périphérique
@@ -2814,6 +2816,7 @@ impl VideoPlayer {
                         scale_coef: -1,
                         scale_plage: -1,
                         scale_precis: false,
+                        scale_chroma_pleine: false,
                         chemin_affichage: 0,
                         hw_requested,
                         hw_active: false,
@@ -7108,6 +7111,25 @@ fn arrondi_precis(meme_taille: bool, filtres: &str, bits_source: u8) -> bool {
     !meme_taille || bits_source > 8 || filtres.contains("libplacebo") || filtres.contains("zscale")
 }
 
+/// Faut-il `SWS_FULL_CHR_H_INT` pour cette conversion vers RGBA ?
+///
+/// **Oui si la source d'ORIGINE a plus de 8 bits et n'est pas HDR** (10 bits SDR, logiciel ou P010) :
+/// sans lui, swscale convertit « par tables » — Y ramené à un indice 8 bits, tables arrondies
+/// par défaut — et l'image sort **~1,6 niveau trop sombre** (mesuré sur un dégradé 10 bits
+/// BT.709 limitée : écart moyen −1,62/255, pire −2,57 ; `SWS_ACCURATE_RND` n'y change rien).
+/// Avec lui, swscale calcule chaque pixel en entier avec arrondi : écart moyen +0,006, pire 0,50,
+/// soit le résultat du shader YUV (`rendu_yuv.rs`), de `ffmpeg -vf scale` et de `zscale`.
+/// L'origine compte, pas l'image convertie : l'étage de tramage d'une source 10 bits SDR
+/// (libplacebo) rend du `yuv420p` 8 bits, que swscale assombrirait de la même façon.
+/// **Non sinon** : il coûte ~2,2× sur le chemin par tables (1080p 10 bits 3,6 → 8,0 ms/image,
+/// 4K 14,4 → 31,5 ms) ; le 8 bits même taille passe par le convertisseur SIMD, qui l'ignore.
+/// Périmètre choisi (option « C », `docs/ETUDE-RENDU-YUV.md`) : ni les sources 8 bits
+/// redimensionnées par le CPU, ni la sortie de l'étage HDR (PQ/HLG converti en SDR, 4K comprise),
+/// qui restent ~1,7 niveau sous la formule mais gardent leur vitesse.
+fn chroma_pleine(bits_origine: u8, hdr_origine: bool) -> bool {
+    bits_origine > 8 && !hdr_origine
+}
+
 /// Profondeur (bits) de la première composante d'un format de pixels ; 8 si inconnu.
 unsafe fn bits_du_format(format: AVPixelFormat) -> u8 {
     let desc = av_pix_fmt_desc_get(format);
@@ -7119,8 +7141,8 @@ unsafe fn bits_du_format(format: AVPixelFormat) -> u8 {
 }
 
 /// Traduit la méthode de mise à l'échelle choisie en options libswscale (`precis` : voir
-/// `arrondi_precis`).
-fn scaling_flags(method: &crate::config::ScalingMethod, precis: bool) -> c_int {
+/// `arrondi_precis` ; `pleine` : voir `chroma_pleine`).
+fn scaling_flags(method: &crate::config::ScalingMethod, precis: bool, pleine: bool) -> c_int {
     use crate::config::ScalingMethod::*;
     let flags = match method {
         NearestNeighbor => SWS_POINT,
@@ -7129,8 +7151,9 @@ fn scaling_flags(method: &crate::config::ScalingMethod, precis: bool) -> c_int {
         Lanczos => SWS_LANCZOS,
         Area => SWS_AREA,
     };
-    if precis {
-        flags | SWS_ACCURATE_RND
+    let flags = if precis { flags | SWS_ACCURATE_RND } else { flags };
+    if pleine {
+        flags | SWS_FULL_CHR_H_INT
     } else {
         flags
     }
@@ -7671,6 +7694,36 @@ unsafe fn decodeur_impose(
     choisi
 }
 
+/// Contexte swscale `source` → RGBA plage complète, matrice `coef` (`SWS_CS_*`), plage source
+/// `plage` (0 limitée, 1 complète) ; nul en cas d'échec. Partagé avec les tests de teinte.
+unsafe fn contexte_rgba(
+    taille: (i32, i32),
+    format: AVPixelFormat,
+    sortie: (i32, i32),
+    flags: c_int,
+    coef: i32,
+    plage: i32,
+) -> *mut SwsContext {
+    let ctx = sws_getContext(
+        taille.0,
+        taille.1,
+        format,
+        sortie.0,
+        sortie.1,
+        AVPixelFormat::AV_PIX_FMT_RGBA,
+        flags,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null(),
+    );
+    if !ctx.is_null() {
+        // RVB en sortie : plage complète. Sans effet (retour négatif) sur une source déjà RVB.
+        let table = sws_getCoefficients(coef);
+        sws_setColorspaceDetails(ctx, table, plage, table, 1, 0, 1 << 16, 1 << 16);
+    }
+    ctx
+}
+
 unsafe fn scale_frame_to_rgba(
     vs: &mut VideoStream,
     frame: *mut AVFrame,
@@ -8003,6 +8056,17 @@ unsafe fn scale_frame_to_rgba(
     }
 
     let precis = arrondi_precis(width == dw && height == dh, filters_description, bits_du_format(src_format));
+    let bits_origine = if format_decode < 0 {
+        8
+    } else {
+        bits_du_format(std::mem::transmute::<c_int, AVPixelFormat>(format_decode))
+    };
+    let hdr_origine = matches!(
+        (*frame).color_trc,
+        ffmpeg_sys_next::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084
+            | ffmpeg_sys_next::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67
+    );
+    let pleine = chroma_pleine(bits_origine.max(bits_du_format(src_format)), hdr_origine);
 
     // Le format d'entrée peut changer en cours de flux (ou être NV12 après un
     // rapatriement matériel) et la taille d'affichage varie avec la fenêtre :
@@ -8016,30 +8080,16 @@ unsafe fn scale_frame_to_rgba(
             || vs.scale_dst_height != dh
             || vs.scale_coef != coef
             || vs.scale_plage != plage_src
-            || vs.scale_precis != precis)
+            || vs.scale_precis != precis
+            || vs.scale_chroma_pleine != pleine)
     {
         sws_freeContext(vs.scale_context);
         vs.scale_context = std::ptr::null_mut();
     }
 
     if vs.scale_context.is_null() {
-        vs.scale_context = sws_getContext(
-            width,
-            height,
-            src_format,
-            dw,
-            dh,
-            AVPixelFormat::AV_PIX_FMT_RGBA,
-            scaling_flags(method, precis),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        );
-        if !vs.scale_context.is_null() {
-            // RVB en sortie : plage complète. Sans effet (retour négatif) sur une source déjà RVB.
-            let table = sws_getCoefficients(coef);
-            sws_setColorspaceDetails(vs.scale_context, table, plage_src, table, 1, 0, 1 << 16, 1 << 16);
-        }
+        vs.scale_context =
+            contexte_rgba((width, height), src_format, (dw, dh), scaling_flags(method, precis, pleine), coef, plage_src);
         tracing::info!(
             "Conversion couleur : matrice SWS_CS {} / plage {} (origine : colorspace {:?}, plage {:?}, {}x{}, format converti {:?}, imposé : {:?}/{:?})",
             coef, if plage_src == 1 { "complète" } else { "limitée" },
@@ -8048,6 +8098,7 @@ unsafe fn scale_frame_to_rgba(
         vs.scale_coef = coef;
         vs.scale_plage = plage_src;
         vs.scale_precis = precis;
+        vs.scale_chroma_pleine = pleine;
         vs.scale_format = src_format;
         vs.scale_method = method.clone();
         vs.scale_src_width = width;
@@ -8672,6 +8723,116 @@ mod tests_echelle {
         assert!(arrondi_precis(true, "", 10));
     }
 
+    /// Convertit par le chemin RGBA du lecteur (mêmes options que `scale_frame_to_rgba`) un
+    /// dégradé Y de 300 à 500 (10 bits, plage limitée BT.709, chroma uniforme `uv`) et le compare,
+    /// canal par canal, à la conversion exacte du shader (`rendu_yuv::convertir_pixel_reel`,
+    /// arrondie). `filtres` : la chaîne qui a précédé (elle décide de `SWS_ACCURATE_RND`). Rend
+    /// (écart moyen signé, pire écart absolu), en niveaux sur 255.
+    unsafe fn ecart_degrade(format: AVPixelFormat, bits_origine: u8, filtres: &str, uv: (u16, u16)) -> (f64, f64) {
+        let (w, h) = (640i32, 4i32);
+        let y_de = |x: i32| 300 + x * 200 / (w - 1);
+        let bits_fmt = bits_du_format(format);
+        let precis = arrondi_precis(true, filtres, bits_fmt);
+        let flags = scaling_flags(&ScalingMethod::Bilinear, precis, chroma_pleine(bits_origine.max(bits_fmt), false));
+        let ctx = contexte_rgba((w, h), format, (w, h), flags, 1, 0);
+        assert!(!ctx.is_null());
+        let f = av_frame_alloc();
+        (*f).width = w;
+        (*f).height = h;
+        (*f).format = format as c_int;
+        assert_eq!(av_frame_get_buffer(f, 64), 0);
+        // Valeurs sur `bits_fmt` bits ; une source 8 bits reçoit le 10 bits ramené (÷4, arrondi).
+        let echant = |v: i32| if bits_fmt > 8 { v } else { (v + 2) / 4 };
+        let ecrire16 = |plan: usize, l: i32, x: i32, v: i32, decalage: u32| {
+            let p = (*f).data[plan].offset((l * (*f).linesize[plan]) as isize) as *mut u16;
+            *p.offset(x as isize) = (v as u16) << decalage;
+        };
+        let ecrire8 = |plan: usize, l: i32, x: i32, v: i32| {
+            *(*f).data[plan].offset((l * (*f).linesize[plan] + x) as isize) = v as u8;
+        };
+        let (u, v) = (uv.0 as i32, uv.1 as i32);
+        for l in 0..h {
+            for x in 0..w {
+                match format {
+                    AVPixelFormat::AV_PIX_FMT_YUV420P10LE => ecrire16(0, l, x, y_de(x), 0),
+                    AVPixelFormat::AV_PIX_FMT_P010LE => ecrire16(0, l, x, y_de(x), 6),
+                    _ => ecrire8(0, l, x, echant(y_de(x))),
+                }
+            }
+        }
+        for l in 0..h / 2 {
+            for x in 0..w / 2 {
+                match format {
+                    AVPixelFormat::AV_PIX_FMT_YUV420P10LE => {
+                        ecrire16(1, l, x, u, 0);
+                        ecrire16(2, l, x, v, 0);
+                    }
+                    AVPixelFormat::AV_PIX_FMT_P010LE => {
+                        ecrire16(1, l, 2 * x, u, 6);
+                        ecrire16(1, l, 2 * x + 1, v, 6);
+                    }
+                    _ => {
+                        ecrire8(1, l, x, echant(u));
+                        ecrire8(2, l, x, echant(v));
+                    }
+                }
+            }
+        }
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let dst: [*mut u8; 4] = [rgba.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()];
+        let pas: [c_int; 4] = [w * 4, 0, 0, 0];
+        sws_scale(ctx, (*f).data.as_ptr() as *const *const u8, (*f).linesize.as_ptr(), 0, h, dst.as_ptr(), pas.as_ptr());
+        sws_freeContext(ctx);
+        let bits_ref = if bits_fmt > 8 { 10 } else { 8 };
+        let (mut somme, mut pire, mut n) = (0f64, 0f64, 0f64);
+        for l in 0..h {
+            for x in 0..w {
+                let yuv = [echant(y_de(x)) as u16, echant(u) as u16, echant(v) as u16];
+                let attendu = crate::rendu_yuv::convertir_pixel_reel(1, false, bits_ref, yuv)
+                    .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as f64);
+                for c in 0..3 {
+                    let e = rgba[((l * w + x) * 4 + c as i32) as usize] as f64 - attendu[c];
+                    somme += e;
+                    pire = pire.max(e.abs());
+                    n += 1.0;
+                }
+            }
+        }
+        let mut f2 = f;
+        av_frame_free(&mut f2);
+        (somme / n, pire)
+    }
+
+    #[test]
+    fn le_chemin_rgba_10_bits_rend_la_teinte_du_shader() {
+        // Gris, puis une teinte (U et V hors du neutre) : R, V et B sont tous vérifiés.
+        for uv in [(512u16, 512u16), (420, 610), (600, 450)] {
+            let tramage = "libplacebo=format=yuv420p:dithering=blue";
+            for (format, filtres, nom) in [
+                (AVPixelFormat::AV_PIX_FMT_YUV420P10LE, "", "yuv420p10"),
+                (AVPixelFormat::AV_PIX_FMT_P010LE, "", "p010"),
+                // Source 10 bits passée par l'étage de tramage (libplacebo → yuv420p 8 bits).
+                (AVPixelFormat::AV_PIX_FMT_YUV420P, tramage, "yuv420p issu d'un 10 bits"),
+            ] {
+                let (moyen, pire) = unsafe { ecart_degrade(format, 10, filtres, uv) };
+                assert!(moyen.abs() < 0.25, "{nom} {uv:?} : écart moyen {moyen:+.3}/255 (avant : −1,6)");
+                assert!(pire <= 1.0, "{nom} {uv:?} : pire écart {pire}/255");
+            }
+        }
+    }
+
+    #[test]
+    fn le_chemin_rgba_8_bits_meme_taille_ne_bouge_pas() {
+        // Source 8 bits, même taille : convertisseur SIMD de swscale, sans `SWS_FULL_CHR_H_INT`
+        // (inchangé ; il tronque : ~−0,5 en moyenne, jamais plus d'un niveau).
+        assert!(!chroma_pleine(8, false));
+        // Périmètre choisi : la sortie de l'étage HDR garde la conversion rapide.
+        assert!(chroma_pleine(10, false));
+        assert!(!chroma_pleine(10, true));
+        let (moyen, pire) = unsafe { ecart_degrade(AVPixelFormat::AV_PIX_FMT_YUV420P, 8, "", (128 * 4, 128 * 4)) };
+        assert!(moyen.abs() < 1.0 && pire <= 1.0, "8 bits : moyen {moyen:+.3}, pire {pire}");
+    }
+
     #[test]
     fn profondeur_des_formats() {
         unsafe {
@@ -8778,13 +8939,15 @@ mod tests_echelle {
     fn la_methode_choisie_reste_appliquee() {
         for m in [ScalingMethod::Lanczos, ScalingMethod::Bilinear, ScalingMethod::Bicubic,
                   ScalingMethod::NearestNeighbor, ScalingMethod::Area] {
-            let meme = scaling_flags(&m, false);
-            let redim = scaling_flags(&m, true);
+            let meme = scaling_flags(&m, false, false);
+            let redim = scaling_flags(&m, true, false);
             assert_eq!(meme & SWS_ACCURATE_RND, 0, "{m:?} sans redimensionnement");
             assert_ne!(redim & SWS_ACCURATE_RND, 0, "{m:?} avec redimensionnement");
             assert_eq!(redim & !SWS_ACCURATE_RND, meme, "la méthode choisie reste appliquée");
         }
-        assert_ne!(scaling_flags(&ScalingMethod::Lanczos, false) & SWS_LANCZOS, 0);
+        assert_ne!(scaling_flags(&ScalingMethod::Lanczos, false, false) & SWS_LANCZOS, 0);
+        assert_eq!(scaling_flags(&ScalingMethod::Bilinear, true, false) & SWS_FULL_CHR_H_INT, 0);
+        assert_ne!(scaling_flags(&ScalingMethod::Bilinear, false, true) & SWS_FULL_CHR_H_INT, 0);
     }
 }
 
