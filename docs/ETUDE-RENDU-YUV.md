@@ -204,8 +204,11 @@ le HDR reste bloqué par winit, pas par l'affichage.
      fenêtre sur le bureau réel et capturent un Xvfb noir ; les lancer avec
      `env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11` (et un `python3` qui a numpy/PIL).
 3. **dmabuf → EGLImage, sans aucune copie par le processeur — FAIT (2026-12-13)**, derrière le
-   réglage `video.affichage_dmabuf` (**défaut : non**, case « Affichage sans copie (dmabuf,
-   expérimental) » des préférences vidéo, effective au média suivant).
+   réglage `video.affichage_dmabuf` (**défaut : oui** depuis l'essai concluant sur le bureau réel
+   du 2026-12-13 ; une configuration sans le champ prend ce défaut, un `false` explicite est
+   respecté), case « Affichage sans copie (dmabuf) » des préférences vidéo, effective au média
+   suivant. Le repli automatique (pas d'EGL, import refusé, première image différente de la copie)
+   est inchangé.
    - **Sonde de faisabilité.** eframe 0.33 crée son contexte par glutin avec
      `ApiPreference::FallbackEgl` (`eframe-0.33.3/src/native/glow_integration.rs:968`) :
      `glutin-winit` le traduit en **EGL seul sous Wayland** et en `GlxThenEgl` sous X11, donc **GLX

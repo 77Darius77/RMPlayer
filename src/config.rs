@@ -233,9 +233,10 @@ pub struct VideoSettings {
     /// et importée telle quelle dans une texture OpenGL (EGLImage). Ne fonctionne que sous un
     /// contexte EGL (Wayland) offrant `EGL_EXT_image_dma_buf_import` ; sinon, ou si l'import
     /// échoue, ou si la première image importée diffère de la copie, retour automatique au rendu
-    /// YUV avec rapatriement. Désactivé par défaut tant que le banc sur le bureau réel n'a pas
-    /// prouvé l'image. Pris en compte au prochain chargement d'un média.
-    #[serde(default)]
+    /// YUV avec rapatriement. Activé par défaut depuis l'essai sur le bureau réel (2026-12-13) ;
+    /// une configuration sans ce champ prend ce défaut, un `false` explicite est respecté. Pris en
+    /// compte au prochain chargement d'un média.
+    #[serde(default = "default_vrai")]
     pub affichage_dmabuf: bool,
     /// Méthode de réduction/agrandissement côté CPU
     #[serde(default = "default_scaling_method", deserialize_with = "tolerant_scaling")]
@@ -1721,7 +1722,7 @@ impl Default for VideoSettings {
             hardware_decoding: true,
             gpu_scaling: true,
             rendu_yuv: true,
-            affichage_dmabuf: false,
+            affichage_dmabuf: true,
             scaling_method: ScalingMethod::Lanczos,
             deband: false,
             denoise: 0,
@@ -2851,6 +2852,18 @@ mod tests {
         assert_eq!(ancien.max_fps, 0);
         assert!(ancien.decoders.is_empty());
         assert_eq!(PlaybackSettings::default().priority, crate::systeme::Priorite::Normale);
+    }
+
+    #[test]
+    fn l_affichage_dmabuf_est_actif_par_defaut_et_un_non_explicite_est_respecte() {
+        assert!(VideoSettings::default().affichage_dmabuf);
+        let ancien: VideoSettings = serde_json::from_str("{}").unwrap();
+        assert!(ancien.affichage_dmabuf, "ancienne configuration sans le champ : défaut oui");
+        let refuse: VideoSettings = serde_json::from_str(r#"{"affichage_dmabuf": false}"#).unwrap();
+        assert!(!refuse.affichage_dmabuf, "un non explicite est gardé");
+        let relu: VideoSettings =
+            serde_json::from_str(&serde_json::to_string(&refuse).unwrap()).unwrap();
+        assert!(!relu.affichage_dmabuf, "le non survit à l'enregistrement");
     }
 
     #[test]

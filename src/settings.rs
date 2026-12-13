@@ -1138,7 +1138,7 @@ fn dessiner_video(app: &mut App, ui: &mut egui::Ui) {
         }
         let mut dmabuf = app.config.video.affichage_dmabuf;
         if ui
-            .add_enabled(yuv, egui::Checkbox::new(&mut dmabuf, "Affichage sans copie (dmabuf, expérimental)"))
+            .add_enabled(yuv, egui::Checkbox::new(&mut dmabuf, "Affichage sans copie (dmabuf)"))
             .on_hover_text(
                 "En décodage matériel (VA-API), sans filtre ni réduction par le processeur, \
                  l'image décodée reste dans la carte graphique : elle est affichée directement, \

@@ -87,9 +87,10 @@ Réglages : `interface.window_pos/size/maximized`, `playback.shuffle`. Outils :
 
 **Tout le plan est fait** : les cinq chantiers (fenêtre, association, playlist, vignettes,
 MPRIS), la finition des réglages (⑥→⑨) **et le HDR** (⑩, session 35 : conversion tonale,
-tramage 10→8, débanding GPU). Il ne reste que l'**affichage sans rapatriement** (dmabuf/EGL),
-qui n'a de sens qu'avec une surface capable de HDR — la fenêtre est aujourd'hui en RGBA 8 bits
-SDR, et c'est dit dans `src/hdr.rs`. Voir `docs/HDR.md`.
+tramage 10→8, débanding GPU). L'**affichage sans rapatriement** (dmabuf → EGLImage) est fait
+et **actif par défaut** depuis le 2026-12-13 (`video.affichage_dmabuf`, repli automatique sur le
+rendu YUV avec copie hors Wayland/EGL) — voir `docs/ETUDE-RENDU-YUV.md` §3. La fenêtre reste en
+RGBA 8 bits SDR, et c'est dit dans `src/hdr.rs`. Voir `docs/HDR.md`.
 
 **Pour de nouvelles fonctions** : le reste à faire réel (vérifié dans le code) est dans
 **`docs/PROCHAINES-FONCTIONS.md`**, et la façon de les ajouter sans produire un faux « fait »
