@@ -1414,6 +1414,10 @@ pub struct InterfaceSettings {
     pub show_progress_bar: bool,
     /// Garder la barre de contrôles visible même en plein écran
     pub controls_always_visible: bool,
+    /// Masquer la barre de lecture flottante (et le pointeur en plein écran) après 2,5 s sans
+    /// mouvement de souris pendant la lecture. Elle revient au moindre mouvement.
+    #[serde(default = "default_vrai")]
+    pub masquage_auto_barre: bool,
     /// Mettre en pause quand la fenêtre perd le focus (0 = jamais, 1 = perte de
     /// focus, 2 = fenêtre réduite seulement).
     ///
@@ -1840,6 +1844,7 @@ impl Default for InterfaceSettings {
             osd_duration: 3000,
             show_progress_bar: true,
             controls_always_visible: false,
+            masquage_auto_barre: true,
             pause_sur_perte_focus: 0,
             reprendre_sur_focus: true,
             tray_icon: false,

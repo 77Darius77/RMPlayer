@@ -987,6 +987,15 @@ fn dessiner_interface(app: &mut App, ui: &mut egui::Ui) {
             let _ = app.config.save();
         }
         if ui
+            .checkbox(
+                &mut app.config.interface.masquage_auto_barre,
+                "Masquer la barre de lecture après 2,5 s sans mouvement",
+            )
+            .changed()
+        {
+            let _ = app.config.save();
+        }
+        if ui
             .checkbox(&mut app.config.interface.show_osd, "Afficher l'OSD (touche O)")
             .changed()
         {
@@ -3460,6 +3469,7 @@ fn interface_modifiee(app: &App) -> bool {
         || a.show_title != d.show_title
         || a.show_progress_bar != d.show_progress_bar
         || a.controls_always_visible != d.controls_always_visible
+        || a.masquage_auto_barre != d.masquage_auto_barre
         || a.show_osd != d.show_osd
         || a.osd_duration != d.osd_duration
         || a.screenshots_dir != d.screenshots_dir

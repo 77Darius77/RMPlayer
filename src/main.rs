@@ -37,6 +37,7 @@ mod shaders;
 mod signets;
 mod sortie_audio;
 mod systeme;
+mod style;
 mod theme;
 mod tray;
 
