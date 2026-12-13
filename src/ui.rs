@@ -107,8 +107,14 @@ pub struct App {
     last_seek_at: Option<std::time::Instant>,
     /// Interface masquée (touche Tab : présentation plein écran sans panneaux)
     ui_hidden: bool,
-    /// Zone centrale de l'image précédente (la vidéo) : la barre flottante s'y place.
+    /// Zone centrale de l'image précédente : la surface DISPONIBLE pour la vidéo (le panneau
+    /// central, bornée à la fenêtre), pas le rectangle de l'image. La barre flottante et le
+    /// volet en surimpression s'y placent. En « Rogner », l'image dépasse la fenêtre : s'y
+    /// caler envoyait la barre sous le bas de l'écran (écran 21:9, film 16:9).
     zone_centrale: Option<egui::Rect>,
+    /// État plein écran rapporté par le gestionnaire de fenêtres au tour précédent : un
+    /// changement venu de lui (raccourci KWin, menu de la fenêtre) resynchronise `fullscreen`.
+    plein_ecran_wm_prec: Option<bool>,
     /// Rectangle de la barre de lecture flottante à l'image précédente (souris dessus = visible).
     barre_rect: Option<egui::Rect>,
     /// Dernier mouvement, clic ou molette de la souris : départ du masquage automatique.
@@ -939,6 +945,7 @@ impl App {
             last_seek_at: None,
             ui_hidden: false,
             zone_centrale: None,
+            plein_ecran_wm_prec: None,
             barre_rect: None,
             derniere_activite_souris: std::time::Instant::now(),
             derniere_pos_souris: None,
@@ -2338,6 +2345,20 @@ impl App {
         tracing::info!("Plein écran: {}", enabled);
     }
 
+    /// Adopte un plein écran décidé par le gestionnaire de fenêtres (raccourci KWin, menu de la
+    /// fenêtre) : sans cela le lecteur se croyait en fenêtre, gardait le volet playlist en
+    /// panneau fixe (jamais masqué) et la vidéo se réduisait. Seules les TRANSITIONS du
+    /// gestionnaire comptent, et jamais pendant une demande du lecteur en attente : entre
+    /// l'envoi d'une demande et la confirmation de KWin, l'état rapporté est encore l'ancien.
+    fn suivre_plein_ecran_wm(&mut self, ctx: &egui::Context) {
+        let Some(wm) = ctx.input(|i| i.viewport().fullscreen) else { return };
+        let precedent = self.plein_ecran_wm_prec.replace(wm);
+        if precedent.is_some_and(|p| p != wm) && self.pending_fullscreen.is_none() && wm != self.fullscreen {
+            self.fullscreen = wm;
+            tracing::info!("Plein écran: {} (décidé par le gestionnaire de fenêtres)", wm);
+        }
+    }
+
     /// Mémorise la taille et la position de la fenêtre, pour la retrouver au
     /// lancement suivant.
     ///
@@ -3521,6 +3542,7 @@ impl App {
         // pouvoir envoyer une commande au viewport, et la sortie du plein écran doit
         // être confirmée au gestionnaire de fenêtres (elle ne l'était pas : Échap
         // masquait l'interface mais laissait la fenêtre en plein écran).
+        self.suivre_plein_ecran_wm(ctx);
         if let Some(enabled) = self.pending_fullscreen.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
         }
@@ -4985,7 +5007,9 @@ impl App {
         let cadre_central = egui::Frame::central_panel(&ctx.style())
             .inner_margin(0)
             .fill(if au_repos { ctx.style().visuals.panel_fill } else { egui::Color32::BLACK });
+        let mut zone_disponible = None;
         let zone_centrale = egui::CentralPanel::default().frame(cadre_central).show(ctx, |ui| {
+            zone_disponible = Some(ui.max_rect());
             if au_repos {
                 self.dessiner_accueil(ui);
             } else {
@@ -5101,7 +5125,20 @@ impl App {
                 }
             }
         });
-        self.zone_centrale = Some(zone_centrale.response.rect);
+        // Surface disponible, pas `response.rect` : celui-ci englobe l'image, qui dépasse la
+        // fenêtre en « Rogner » (et s'étend à l'écran entier quand elle est décalée).
+        let ecran = ctx.content_rect();
+        let zone = zone_disponible.unwrap_or(zone_centrale.response.rect).intersect(ecran);
+        if self.zone_centrale != Some(zone) {
+            tracing::debug!(
+                target: "kinterface",
+                "zone centrale {:?} (image/panneau {:?}, fenêtre {:?})",
+                zone,
+                zone_centrale.response.rect,
+                ecran
+            );
+        }
+        self.zone_centrale = Some(zone);
         if !au_repos {
             // Les récents de l'accueil seront relus au prochain retour à l'accueil.
             self.recents_accueil = None;
@@ -5548,6 +5585,41 @@ const DELAI_MASQUAGE_BARRE: std::time::Duration = std::time::Duration::from_mill
 /// Largeur du volet playlist en surimpression (plein écran).
 const LARGEUR_VOLET_SURIMPRESSION: f32 = 320.0;
 
+/// Ce que la ligne de commandes de la barre affiche selon la largeur de la barre entière.
+///
+/// Paliers : sous 760 px plus de texte (chapitre / fichier) au centre ; sous 680 px curseur de
+/// volume réduit à 60 px, sans « NN % » ni pastille de vitesse ; sous 540 px ni arrêt ni
+/// sous-titres ; sous 440 px ni précédent / suivant, ni curseur de volume, ni bouton playlist
+/// (la touche L reste). Le bouton lecture/pause, la progression, le muet et le plein écran
+/// restent toujours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MiseEnPageBarre {
+    texte_centre: bool,
+    vitesse_pourcentage: bool,
+    arret_sous_titres: bool,
+    precedent_suivant: bool,
+    /// Largeur du curseur de volume ; `None` = pas de curseur.
+    curseur_volume: Option<f32>,
+}
+
+impl MiseEnPageBarre {
+    fn pour(largeur_barre: f32) -> Self {
+        Self {
+            texte_centre: largeur_barre >= 760.0,
+            vitesse_pourcentage: largeur_barre >= 680.0,
+            arret_sous_titres: largeur_barre >= 540.0,
+            precedent_suivant: largeur_barre >= 440.0,
+            curseur_volume: if largeur_barre >= 680.0 {
+                Some(96.0)
+            } else if largeur_barre >= 440.0 {
+                Some(60.0)
+            } else {
+                None
+            },
+        }
+    }
+}
+
 /// Bouton icône sans cadre de la barre de lecture (40 × 40) : fond seulement au survol.
 ///
 /// Sa géométrie est journalisée (target `kinterface`) : un banc peut cliquer chaque bouton
@@ -5858,10 +5930,11 @@ impl App {
         } else {
             0.0
         };
-        let largeur = (zone.width() - 48.0 - retrait_volet).max(240.0);
+        // Jamais plus large que la zone : au pire, toute la zone (marges sacrifiées).
+        let largeur = (zone.width() - 48.0 - retrait_volet).max(240.0_f32.min(zone.width()));
         let reponse = egui::Area::new(egui::Id::new("barre_lecture"))
             .order(egui::Order::Middle)
-            .fixed_pos(egui::pos2(zone.left() + 24.0, zone.bottom() - 20.0))
+            .fixed_pos(egui::pos2(zone.left() + ((zone.width() - largeur) / 2.0).min(24.0), zone.bottom() - 20.0))
             .pivot(egui::Align2::LEFT_BOTTOM)
             .constrain(false)
             .show(ctx, |ui| {
@@ -5872,8 +5945,9 @@ impl App {
                     .corner_radius(14)
                     .inner_margin(egui::Margin::symmetric(18, 14))
                     .show(ui, |ui| {
-                        let interieur = largeur - 36.0;
+                        let interieur = (largeur - 36.0).max(0.0);
                         ui.set_width(interieur);
+                        ui.set_max_width(interieur);
                         ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
                         self.ligne_progression(ui, ctx, interieur);
                         self.ligne_commandes(ui, ctx, interieur);
@@ -6070,6 +6144,10 @@ impl App {
         use egui_phosphor::regular as icone;
         let (ligne, _) = ui.allocate_exact_size(egui::vec2(largeur, 48.0), egui::Sense::hover());
         let etat = self.player.state();
+        // Adaptation aux petites largeurs (largeur de la barre entière, marges comprises) : on
+        // retire d'abord le moins utile. Le gros bouton lecture/pause, la progression et le
+        // plein écran restent toujours. Rien ne déborde : chaque palier tient dans sa largeur.
+        let mise_en_page = MiseEnPageBarre::pour(largeur + 36.0);
 
         // --- Gauche : précédent, lecture/pause, suivant, arrêt ---
         let mut gauche = ui.new_child(
@@ -6078,7 +6156,9 @@ impl App {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         gauche.spacing_mut().item_spacing.x = 6.0;
-        if bouton_icone(&mut gauche, icone::SKIP_BACK, false, "précédent", "Élément précédent (P)").clicked() {
+        if mise_en_page.precedent_suivant
+            && bouton_icone(&mut gauche, icone::SKIP_BACK, false, "précédent", "Élément précédent (P)").clicked()
+        {
             self.element_precedent();
         }
         // Gros bouton rond rempli d'accent : la commande principale se voit d'abord.
@@ -6102,10 +6182,12 @@ impl App {
         if rep_rond.on_hover_text("Lecture / pause (Espace)").clicked() {
             let _ = self.player.toggle_pause();
         }
-        if bouton_icone(&mut gauche, icone::SKIP_FORWARD, false, "suivant", "Élément suivant (N)").clicked() {
+        if mise_en_page.precedent_suivant
+            && bouton_icone(&mut gauche, icone::SKIP_FORWARD, false, "suivant", "Élément suivant (N)").clicked()
+        {
             self.element_suivant();
         }
-        if bouton_icone(&mut gauche, icone::STOP, false, "arrêt", "Arrêt").clicked() {
+        if mise_en_page.arret_sous_titres && bouton_icone(&mut gauche, icone::STOP, false, "arrêt", "Arrêt").clicked() {
             let _ = self.player.stop();
         }
         let fin_gauche = gauche.min_rect().right();
@@ -6122,53 +6204,63 @@ impl App {
         if bouton_icone(&mut droite, icone_plein, false, "plein écran", "Plein écran (F11)").clicked() {
             self.set_fullscreen(!plein);
         }
-        if bouton_icone(&mut droite, icone::LIST_BULLETS, self.show_playlist, "playlist", "Playlist (L)").clicked() {
+        if mise_en_page.precedent_suivant
+            && bouton_icone(&mut droite, icone::LIST_BULLETS, self.show_playlist, "playlist", "Playlist (L)").clicked()
+        {
             self.basculer_panneau_playlist();
         }
         let sous_titres = self.subtitles.is_visible();
         let icone_st = if sous_titres { icone::SUBTITLES } else { icone::SUBTITLES_SLASH };
-        if bouton_icone(&mut droite, icone_st, false, "sous-titres", "Afficher / masquer les sous-titres (V) — pistes : menu Sous-titres").clicked() {
+        if mise_en_page.arret_sous_titres
+            && bouton_icone(&mut droite, icone_st, false, "sous-titres", "Afficher / masquer les sous-titres (V) — pistes : menu Sous-titres").clicked()
+        {
             self.basculer_sous_titres_visibles();
         }
         droite.add_space(4.0);
         // Pastille de vitesse : clic = retour à 1,0× (comme avant la refonte).
         let vitesse = self.player.get_speed();
-        let pastille = droite.add(
-            egui::Button::new(
-                egui::RichText::new(format!("{:.1}×", vitesse).replace('.', ","))
-                    .font(s::police_chiffres())
-                    .color(s::TEXTE),
-            )
-            .fill(s::PASTILLE_FOND)
-            .stroke(egui::Stroke::new(1.0_f32, s::CONTOUR))
-            .corner_radius(10)
-            .min_size(egui::vec2(54.0, 28.0)),
-        );
-        tracing::debug!(target: "kinterface", "barre-bouton « vitesse » rect {:?}", pastille.rect);
-        if pastille.on_hover_text("Vitesse — clic : 1,0× ( [ et ] pour la changer )").clicked() {
-            self.player.set_speed(1.0);
+        if mise_en_page.vitesse_pourcentage {
+            let pastille = droite.add(
+                egui::Button::new(
+                    egui::RichText::new(format!("{:.1}×", vitesse).replace('.', ","))
+                        .font(s::police_chiffres())
+                        .color(s::TEXTE),
+                )
+                .fill(s::PASTILLE_FOND)
+                .stroke(egui::Stroke::new(1.0_f32, s::CONTOUR))
+                .corner_radius(10)
+                .min_size(egui::vec2(54.0, 28.0)),
+            );
+            tracing::debug!(target: "kinterface", "barre-bouton « vitesse » rect {:?}", pastille.rect);
+            if pastille.on_hover_text("Vitesse — clic : 1,0× ( [ et ] pour la changer )").clicked() {
+                self.player.set_speed(1.0);
+            }
+            droite.add_space(6.0);
         }
-        droite.add_space(6.0);
         droite.add(egui::Separator::default().spacing(8.0));
         droite.add_space(2.0);
-        // Volume : pourcentage, curseur de 96 px, icône (clic = muet).
+        // Volume : pourcentage, curseur (96 px, 60 en largeur réduite), icône (clic = muet).
         let volume = self.player.get_volume();
-        droite.add_sized(
-            [44.0, 20.0],
-            egui::Label::new(
-                egui::RichText::new(format!("{:.0} %", volume * 100.0))
-                    .font(s::police_chiffres())
-                    .color(s::TEXTE_SECONDAIRE),
-            ),
-        );
+        if mise_en_page.vitesse_pourcentage {
+            droite.add_sized(
+                [44.0, 20.0],
+                egui::Label::new(
+                    egui::RichText::new(format!("{:.0} %", volume * 100.0))
+                        .font(s::police_chiffres())
+                        .color(s::TEXTE_SECONDAIRE),
+                ),
+            );
+        }
         let mut nouveau = volume;
-        droite.spacing_mut().slider_width = 96.0;
-        let curseur = droite.add(
-            egui::Slider::new(&mut nouveau, 0.0..=1.5)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        tracing::debug!(target: "kinterface", "barre-bouton « volume » rect {:?}", curseur.rect);
+        if let Some(l) = mise_en_page.curseur_volume {
+            droite.spacing_mut().slider_width = l;
+            let curseur = droite.add(
+                egui::Slider::new(&mut nouveau, 0.0..=1.5)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            tracing::debug!(target: "kinterface", "barre-bouton « volume » rect {:?}", curseur.rect);
+        }
         if nouveau != volume {
             self.player.set_volume(nouveau);
         }
@@ -6195,7 +6287,7 @@ impl App {
             }
         });
         let (g0, d0) = (fin_gauche + 16.0, debut_droite - 16.0);
-        if let Some(texte) = texte_centre {
+        if let Some(texte) = texte_centre.filter(|_| mise_en_page.texte_centre) {
             if d0 - g0 > 40.0 {
                 let g = ligne_tronquee(ui, texte, egui::FontId::proportional(13.0), s::TEXTE_SECONDAIRE, d0 - g0);
                 let x = (ligne.center().x - g.size().x / 2.0).clamp(g0, (d0 - g.size().x).max(g0));
@@ -6269,7 +6361,9 @@ impl App {
         // sur la progression ou glisser-déposer dans la playlist : les contrôles restent.
         let sur = |r: Option<egui::Rect>| pointeur.zip(r).is_some_and(|(p, r)| r.expand(8.0).contains(p));
         let sur_barre = sur(self.barre_rect);
-        let sur_volet = volet && sur(self.playlist_rect);
+        // Le volet playlist ne retient PAS les contrôles quand le pointeur y est simplement posé
+        // (resté là, ou recouvert par le volet à son ouverture : il ne se masquait jamais) ;
+        // bouger dessus est un mouvement comme ailleurs et suffit à le garder.
         let glisse_playlist = volet && egui::DragAndDrop::has_payload_of_type::<usize>(ctx);
 
         // En plein écran sans « contrôles toujours visibles », les contrôles ne viennent qu'au
@@ -6280,7 +6374,7 @@ impl App {
         let masquable = etat != PlayerState::Idle
             && (plein_ecran_discret
                 || (interface.masquage_auto_barre && etat == PlayerState::Playing));
-        let retenue = sur_barre || sur_volet || glisse_playlist || self.seek_preview.is_some();
+        let retenue = sur_barre || glisse_playlist || self.seek_preview.is_some();
         let visible = !masquable || retenue || ecoule < DELAI_MASQUAGE_BARRE;
 
         let raison = || {
@@ -6288,8 +6382,8 @@ impl App {
                 "inactivité de la souris"
             } else if !masquable {
                 "barre non masquable"
-            } else if sur_volet || glisse_playlist {
-                "pointeur sur la playlist ou glisser-déposer en cours"
+            } else if glisse_playlist {
+                "glisser-déposer dans la playlist en cours"
             } else if retenue {
                 "pointeur sur la barre ou glissement en cours"
             } else if activite {
@@ -6949,5 +7043,64 @@ mod tests_scenario_banc {
         let v = tailles_banc("3000:900x600, 1000:1280x800,x:y,2000:10x10,4000:abc");
         assert_eq!(v, vec![(3000, (900.0, 600.0)), (1000, (1280.0, 800.0))]);
         assert!(tailles_banc("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests_mise_en_page_barre {
+    use super::MiseEnPageBarre;
+
+    /// Largeur occupée par la ligne de commandes pour un palier, avec les tailles réelles :
+    /// boutons 40 px, lecture 48, pastille 54 (+6), « NN % » 44, séparateur 8 (+4 et +2),
+    /// 6 px entre éléments à gauche, 4 à droite, 16 px de part et d'autre du centre.
+    fn largeur_commandes(m: MiseEnPageBarre) -> f32 {
+        let mut gauche = vec![48.0];
+        if m.precedent_suivant {
+            gauche.extend([40.0, 40.0]);
+        }
+        if m.arret_sous_titres {
+            gauche.push(40.0);
+        }
+        let mut droite = vec![40.0, 4.0, 8.0, 2.0, 40.0];
+        if m.precedent_suivant {
+            droite.push(40.0);
+        }
+        if m.arret_sous_titres {
+            droite.push(40.0);
+        }
+        if m.vitesse_pourcentage {
+            droite.extend([54.0, 6.0, 44.0]);
+        }
+        if let Some(l) = m.curseur_volume {
+            droite.push(l);
+        }
+        let somme = |v: &Vec<f32>, e: f32| v.iter().sum::<f32>() + e * v.len() as f32;
+        somme(&gauche, 6.0) + somme(&droite, 4.0) + 32.0
+    }
+
+    #[test]
+    fn chaque_palier_tient_dans_sa_largeur() {
+        // Le bas de chaque palier (le cas le plus serré), barre entière moins ses marges de 36 px.
+        for largeur in [240.0, 440.0, 540.0, 680.0, 760.0, 1100.0] {
+            let m = MiseEnPageBarre::pour(largeur);
+            let besoin = largeur_commandes(m);
+            assert!(besoin <= largeur - 36.0, "{largeur} px : {besoin} px nécessaires ({m:?})");
+        }
+    }
+
+    #[test]
+    fn paliers() {
+        let large = MiseEnPageBarre::pour(1800.0);
+        assert!(large.texte_centre && large.vitesse_pourcentage && large.arret_sous_titres);
+        assert_eq!(large.curseur_volume, Some(96.0));
+        let m = MiseEnPageBarre::pour(700.0);
+        assert!(!m.texte_centre && m.vitesse_pourcentage);
+        let m = MiseEnPageBarre::pour(600.0);
+        assert!(!m.vitesse_pourcentage && m.arret_sous_titres);
+        assert_eq!(m.curseur_volume, Some(60.0));
+        let m = MiseEnPageBarre::pour(500.0);
+        assert!(!m.arret_sous_titres && m.precedent_suivant);
+        let m = MiseEnPageBarre::pour(400.0);
+        assert!(!m.precedent_suivant && m.curseur_volume.is_none());
     }
 }
