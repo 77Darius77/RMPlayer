@@ -118,6 +118,16 @@ pub struct App {
     derniere_pos_souris: Option<egui::Pos2>,
     /// Visibilité de la barre au tour précédent : sert seulement à journaliser les transitions.
     barre_visible: Option<bool>,
+    /// Visibilité des contrôles flottants calculée à ce tour (barre de lecture et, en plein
+    /// écran, volet playlist en surimpression) : une seule décision pour les deux.
+    controles_visibles: bool,
+    /// Opacité du fondu commun aux contrôles flottants (0 = masqués, 1 = visibles).
+    opacite_controles: f32,
+    /// Rectangle du volet playlist en surimpression (plein écran) à l'image précédente :
+    /// souris dessus = activité, comme pour la barre.
+    playlist_rect: Option<egui::Rect>,
+    /// Visibilité du volet playlist en surimpression au tour précédent (journal des transitions).
+    playlist_visible: Option<bool>,
     /// Fichiers récents de l'accueil, avec leur position de reprise. Relus quand l'accueil
     /// s'affiche, pas à chaque image (le fichier des positions est sur le disque).
     recents_accueil: Option<Vec<(PathBuf, Option<u64>)>>,
@@ -933,6 +943,10 @@ impl App {
             derniere_activite_souris: std::time::Instant::now(),
             derniere_pos_souris: None,
             barre_visible: None,
+            controles_visibles: true,
+            opacite_controles: 1.0,
+            playlist_rect: None,
+            playlist_visible: None,
             recents_accueil: None,
             hauteur_accueil: 0.0,
             always_on_top: false,
@@ -4960,6 +4974,9 @@ impl App {
                 });
         }
 
+        // Visibilité des contrôles flottants (barre, volet playlist en plein écran) : décidée
+        // une fois, avant de dessiner l'un ou l'autre.
+        self.maj_visibilite_controles(ctx);
         self.dessiner_playlist(ctx);
 
         // Zone centrale (rendu vidéo) : la vidéo va d'un bord à l'autre, sur fond noir ; l'accueil
@@ -5090,7 +5107,10 @@ impl App {
             self.recents_accueil = None;
         }
         
-        // Barre de lecture flottante, dessinée PAR-DESSUS la vidéo (voir `dessiner_barre_lecture`).
+        // En plein écran, volet playlist en surimpression à droite (la vidéo ne change pas de
+        // taille quand il apparaît ou disparaît), puis la barre de lecture flottante, dessinée
+        // PAR-DESSUS la vidéo (voir `dessiner_barre_lecture`).
+        self.dessiner_playlist_surimpression(ctx);
         self.dessiner_barre_lecture(ctx);
 
         // Fenêtre de paramètres : architecture en sections dépliables (src/settings.rs).
@@ -5525,6 +5545,9 @@ impl App {
 /// Délai sans mouvement de souris après lequel la barre de lecture se masque (en lecture).
 const DELAI_MASQUAGE_BARRE: std::time::Duration = std::time::Duration::from_millis(2500);
 
+/// Largeur du volet playlist en surimpression (plein écran).
+const LARGEUR_VOLET_SURIMPRESSION: f32 = 320.0;
+
 /// Bouton icône sans cadre de la barre de lecture (40 × 40) : fond seulement au survol.
 ///
 /// Sa géométrie est journalisée (target `kinterface`) : un banc peut cliquer chaque bouton
@@ -5815,94 +5838,27 @@ impl App {
         // La barre n'existe pas à cette image tant qu'on ne l'a pas dessinée : un clic là où
         // elle était ne doit pas déplacer la lecture (voir le traitement des clics bruts).
         self.progress_rect = None;
-        let barre_precedente = self.barre_rect.take();
-        let etat = self.player.state();
-        let interface = &self.config.interface;
-        if !interface.show_progress_bar || self.ui_hidden || etat == PlayerState::Idle {
+        self.barre_rect = None;
+        if !self.barre_dessinable() {
             return;
         }
         let Some(zone) = self.zone_centrale else { return };
-
-        // --- Masquage automatique ---
-        // Le mouvement est reconnu de trois façons, chacune suffisante : le déplacement calculé
-        // par egui (`pointer.delta()`), un événement brut `PointerMoved`/`MouseMoved` de ce tour,
-        // ou une position différente de celle du tour précédent. Une seule source suffisait en
-        // X11 ; la redondance couvre les pilotes et compositeurs qui livrent le mouvement par
-        // l'un des canaux seulement (mouvement relatif sans position, curseur masqué…).
-        let (delta, evenement, pressions, pointeur, plein_ecran_wm) = ctx.input(|i| {
-            (
-                i.pointer.delta() != egui::Vec2::ZERO,
-                i.events.iter().any(|e| {
-                    matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_))
-                }),
-                i.pointer.any_pressed()
-                    || i.pointer.any_down()
-                    || i.smooth_scroll_delta != egui::Vec2::ZERO,
-                i.pointer.latest_pos(),
-                i.viewport().fullscreen,
-            )
-        });
-        let deplace = pointeur.is_some() && pointeur != self.derniere_pos_souris;
-        self.derniere_pos_souris = pointeur;
-        let activite = delta || evenement || deplace || pressions;
-        if activite {
-            self.derniere_activite_souris = std::time::Instant::now();
-        }
-        let ecoule = self.derniere_activite_souris.elapsed();
-        let sur_barre = pointeur
-            .zip(barre_precedente)
-            .is_some_and(|(p, r)| r.expand(8.0).contains(p));
-        // En plein écran sans « contrôles toujours visibles », la barre ne vient qu'au mouvement
-        // de la souris. Sinon : masquage pendant la lecture seulement, si l'option est active ;
-        // en pause ou à l'arrêt, elle reste.
-        let plein_ecran_discret = self.fullscreen && !interface.controls_always_visible;
-        let masquable =
-            plein_ecran_discret || (interface.masquage_auto_barre && etat == PlayerState::Playing);
-        let retenue = sur_barre || self.seek_preview.is_some();
-        let visible = !masquable || retenue || ecoule < DELAI_MASQUAGE_BARRE;
-        if self.barre_visible != Some(visible) {
-            // Une ligne par transition (jamais par image) : c'est ce qui permet de dire, sur un
-            // bureau réel, si le mouvement de la souris arrive jusqu'au lecteur.
-            let raison = if !visible {
-                "inactivité de la souris"
-            } else if !masquable {
-                "barre non masquable"
-            } else if retenue {
-                "pointeur sur la barre ou glissement en cours"
-            } else if activite {
-                "mouvement de la souris"
-            } else {
-                "délai de masquage non écoulé"
-            };
-            tracing::debug!(
-                target: "kinterface",
-                "barre de lecture {} ({raison}) — plein écran {} (gestionnaire : {:?}), \
-                 discret {plein_ecran_discret}, état {:?}, souris : delta {delta} évén. {evenement} \
-                 position {deplace} pressions {pressions}, pointeur {:?}",
-                if visible { "visible" } else { "masquée" },
-                self.fullscreen,
-                plein_ecran_wm,
-                etat,
-                pointeur,
-            );
-            self.barre_visible = Some(visible);
-        }
-        if masquable && visible && !retenue {
-            // En pause, egui est passif : sans ce réveil, la barre ne se masquerait jamais.
-            ctx.request_repaint_after(
-                DELAI_MASQUAGE_BARRE.saturating_sub(ecoule) + std::time::Duration::from_millis(20),
-            );
-        }
-        if self.fullscreen && !visible {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-        }
-        let opacite =
-            ctx.animate_bool_with_time(egui::Id::new("barre-lecture-fondu"), visible, 0.15);
+        // Visibilité et fondu décidés par `maj_visibilite_controles`, communs avec le volet
+        // playlist en surimpression.
+        let opacite = self.opacite_controles;
         if opacite <= 0.0 {
             return;
         }
 
-        let largeur = (zone.width() - 48.0).max(240.0);
+        // En plein écran, volet playlist ouvert : la barre s'arrête avant lui (16 px d'écart)
+        // au lieu de passer dessous. Largeur constante tant que le volet est ouvert, même
+        // pendant leur fondu commun : la barre ne « saute » pas.
+        let retrait_volet = if self.playlist_en_surimpression() {
+            LARGEUR_VOLET_SURIMPRESSION + 16.0 - 24.0
+        } else {
+            0.0
+        };
+        let largeur = (zone.width() - 48.0 - retrait_volet).max(240.0);
         let reponse = egui::Area::new(egui::Id::new("barre_lecture"))
             .order(egui::Order::Middle)
             .fixed_pos(egui::pos2(zone.left() + 24.0, zone.bottom() - 20.0))
@@ -6252,10 +6208,149 @@ impl App {
         }
     }
 
+    /// La barre de lecture peut-elle exister à cette image (option active, interface
+    /// non masquée par Tab, un média chargé) ?
+    fn barre_dessinable(&self) -> bool {
+        self.config.interface.show_progress_bar
+            && !self.ui_hidden
+            && self.player.state() != PlayerState::Idle
+    }
+
+    /// Le volet playlist est-il dessiné en surimpression (plein écran, volet ouvert,
+    /// interface non masquée) plutôt qu'en `SidePanel` ?
+    fn playlist_en_surimpression(&self) -> bool {
+        self.fullscreen && self.show_playlist && !self.ui_hidden
+    }
+
+    /// Décide, une fois par image, si les contrôles flottants sont visibles : la barre de
+    /// lecture et, en plein écran, le volet playlist en surimpression. Les deux suivent la
+    /// MÊME décision (même détection de mouvement, même délai, même fondu).
+    ///
+    /// Le mouvement est reconnu de trois façons, chacune suffisante : le déplacement calculé
+    /// par egui (`pointer.delta()`), un événement brut `PointerMoved`/`MouseMoved` de ce tour,
+    /// ou une position différente de celle du tour précédent. Une seule source suffisait en
+    /// X11 ; la redondance couvre les pilotes et compositeurs qui livrent le mouvement par
+    /// l'un des canaux seulement (mouvement relatif sans position, curseur masqué…).
+    fn maj_visibilite_controles(&mut self, ctx: &egui::Context) {
+        let etat = self.player.state();
+        let (delta, evenement, pressions, pointeur, plein_ecran_wm) = ctx.input(|i| {
+            (
+                i.pointer.delta() != egui::Vec2::ZERO,
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_))
+                }),
+                i.pointer.any_pressed()
+                    || i.pointer.any_down()
+                    || i.smooth_scroll_delta != egui::Vec2::ZERO,
+                i.pointer.latest_pos(),
+                i.viewport().fullscreen,
+            )
+        });
+        let deplace = pointeur.is_some() && pointeur != self.derniere_pos_souris;
+        self.derniere_pos_souris = pointeur;
+        let activite = delta || evenement || deplace || pressions;
+        if activite {
+            self.derniere_activite_souris = std::time::Instant::now();
+        }
+        let ecoule = self.derniere_activite_souris.elapsed();
+
+        let barre = self.barre_dessinable();
+        let volet = self.playlist_en_surimpression();
+        if !barre && !volet {
+            // Rien de flottant à cette image : visibles par défaut (le prochain contrôle qui
+            // apparaît part affiché, le fondu ne démarre pas de zéro).
+            self.controles_visibles = true;
+            self.opacite_controles =
+                ctx.animate_bool_with_time(egui::Id::new("barre-lecture-fondu"), true, 0.15);
+            return;
+        }
+
+        // Pointeur sur la barre ou sur le volet (rectangles de l'image précédente), glissement
+        // sur la progression ou glisser-déposer dans la playlist : les contrôles restent.
+        let sur = |r: Option<egui::Rect>| pointeur.zip(r).is_some_and(|(p, r)| r.expand(8.0).contains(p));
+        let sur_barre = sur(self.barre_rect);
+        let sur_volet = volet && sur(self.playlist_rect);
+        let glisse_playlist = volet && egui::DragAndDrop::has_payload_of_type::<usize>(ctx);
+
+        // En plein écran sans « contrôles toujours visibles », les contrôles ne viennent qu'au
+        // mouvement de la souris. Sinon : masquage pendant la lecture seulement, si l'option est
+        // active ; en pause ou à l'arrêt, ils restent. À l'accueil (aucun média), jamais.
+        let interface = &self.config.interface;
+        let plein_ecran_discret = self.fullscreen && !interface.controls_always_visible;
+        let masquable = etat != PlayerState::Idle
+            && (plein_ecran_discret
+                || (interface.masquage_auto_barre && etat == PlayerState::Playing));
+        let retenue = sur_barre || sur_volet || glisse_playlist || self.seek_preview.is_some();
+        let visible = !masquable || retenue || ecoule < DELAI_MASQUAGE_BARRE;
+
+        let raison = || {
+            if !visible {
+                "inactivité de la souris"
+            } else if !masquable {
+                "barre non masquable"
+            } else if sur_volet || glisse_playlist {
+                "pointeur sur la playlist ou glisser-déposer en cours"
+            } else if retenue {
+                "pointeur sur la barre ou glissement en cours"
+            } else if activite {
+                "mouvement de la souris"
+            } else {
+                "délai de masquage non écoulé"
+            }
+        };
+        if barre && self.barre_visible != Some(visible) {
+            // Une ligne par transition (jamais par image) : c'est ce qui permet de dire, sur un
+            // bureau réel, si le mouvement de la souris arrive jusqu'au lecteur.
+            tracing::debug!(
+                target: "kinterface",
+                "barre de lecture {} ({}) — plein écran {} (gestionnaire : {:?}), \
+                 discret {plein_ecran_discret}, état {:?}, souris : delta {delta} évén. {evenement} \
+                 position {deplace} pressions {pressions}, pointeur {:?}, playlist en surimpression {volet}",
+                if visible { "visible" } else { "masquée" },
+                raison(),
+                self.fullscreen,
+                plein_ecran_wm,
+                etat,
+                pointeur,
+            );
+        }
+        self.barre_visible = if barre { Some(visible) } else { None };
+        let volet_visible = volet.then_some(visible);
+        if volet_visible.is_some() && self.playlist_visible != volet_visible {
+            tracing::debug!(
+                target: "kinterface",
+                "playlist (plein écran, suit la barre de lecture) {} ({}) — état {:?}, \
+                 souris : delta {delta} évén. {evenement} position {deplace} pressions {pressions}, \
+                 pointeur {:?}",
+                if visible { "visible" } else { "masquée" },
+                raison(),
+                etat,
+                pointeur,
+            );
+        }
+        self.playlist_visible = volet_visible;
+
+        if masquable && visible && !retenue {
+            // En pause, egui est passif : sans ce réveil, les contrôles ne se masqueraient jamais.
+            ctx.request_repaint_after(
+                DELAI_MASQUAGE_BARRE.saturating_sub(ecoule) + std::time::Duration::from_millis(20),
+            );
+        }
+        if self.fullscreen && !visible {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        self.controles_visibles = visible;
+        self.opacite_controles =
+            ctx.animate_bool_with_time(egui::Id::new("barre-lecture-fondu"), visible, 0.15);
+    }
+
     /// Volet playlist (à droite), déclaré avant le `CentralPanel` : la vidéo se réduit.
     fn dessiner_playlist(&mut self, ctx: &egui::Context) {
-        use crate::style as s;
         if !self.show_playlist || self.ui_hidden {
+            return;
+        }
+        if self.fullscreen {
+            // En plein écran : surimpression masquable (`dessiner_playlist_surimpression`).
             return;
         }
         // **Largeur bornée.** Sans `max_width`, un `SidePanel` se dimensionne sur son contenu :
@@ -6270,294 +6365,7 @@ impl App {
                     .fill(ctx.style().visuals.window_fill)
                     .inner_margin(egui::Margin { left: 10, right: 10, top: 14, bottom: 10 }),
             )
-            .show(ctx, |ui| {
-                let total = self.player.playlist.len();
-                let current = self.player.playlist_index();
-                ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Playlist").size(15.0).strong().color(s::TEXTE));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {}",
-                                if total == 0 { 0 } else { current.min(total - 1) + 1 },
-                                total
-                            ))
-                            .font(s::police_chiffres())
-                            .color(s::TEXTE_SECONDAIRE),
-                        );
-                    });
-                });
-                ui.add_space(6.0);
-
-                let mut to_play: Option<usize> = None;
-                let mut to_remove: Option<usize> = None;
-
-                // Ligne de playlist : dessinée à la main (session 34). Une seule interaction
-                // `click_and_drag` par ligne (clic = lire, glisser = déplacer) — `dnd_drag_source`
-                // avalait le clic ; le texte est tronqué par le moteur de texte ; le ✕ est
-                // enregistré APRÈS la ligne, donc au-dessus d'elle dans sa petite zone.
-                let glisse = egui::DragAndDrop::has_payload_of_type::<usize>(ctx);
-                let relache = ctx.input(|i| i.pointer.any_released());
-                let mut cible: Option<usize> = None;
-                let mut cible_fin = false;
-                let mut rects: Vec<egui::Rect> = Vec::with_capacity(total);
-                let hauteur_ligne = 36.0;
-                let duree_courante = self.player.total_duration_ms();
-                let bas_boutons = 44.0;
-
-                egui::ScrollArea::vertical()
-                    .max_height((ui.available_height() - bas_boutons).max(60.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for i in 0..total {
-                        let is_current = i == current;
-                        let nom = self.player.playlist[i]
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "?".to_string());
-                        let largeur = ui.available_width();
-                        let (rect, reponse) = ui.allocate_exact_size(
-                            egui::vec2(largeur, hauteur_ligne),
-                            egui::Sense::click_and_drag(),
-                        );
-                        rects.push(rect);
-
-                        // Fond : ligne en cours (avec trait d'accent à gauche), survol, sinon rien.
-                        if is_current {
-                            ui.painter().rect_filled(rect, 8.0, s::LIGNE_COURANTE);
-                            let trait_accent = egui::Rect::from_min_size(
-                                egui::pos2(rect.left(), rect.top() + 7.0),
-                                egui::vec2(3.0, rect.height() - 14.0),
-                            );
-                            ui.painter().rect_filled(trait_accent, 2.0, s::ACCENT);
-                        } else if reponse.hovered() {
-                            ui.painter().rect_filled(rect, 8.0, s::LIGNE_SURVOL);
-                        }
-
-                        // Numéro, en gris et en chiffres de chasse fixe.
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 26.0, rect.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            format!("{}", i + 1),
-                            s::police_chiffres(),
-                            if is_current { s::ACCENT } else { s::TEXTE_SECONDAIRE },
-                        );
-
-                        // Durée à droite (connue pour l'élément en cours seulement : les autres
-                        // ne sont pas ouverts), puis le ✕ au survol.
-                        let mut fin_nom = rect.right() - 30.0;
-                        if is_current && duree_courante > 0 {
-                            let g = ui.painter().layout_no_wrap(
-                                Self::format_time(duree_courante),
-                                s::police_chiffres(),
-                                s::TEXTE_SECONDAIRE,
-                            );
-                            let x = rect.right() - 30.0 - g.size().x;
-                            ui.painter().galley(
-                                egui::pos2(x, rect.center().y - g.size().y / 2.0),
-                                g,
-                                s::TEXTE_SECONDAIRE,
-                            );
-                            fin_nom = x - 8.0;
-                        }
-                        let couleur = if is_current {
-                            s::TEXTE_FORT
-                        } else if reponse.hovered() {
-                            s::TEXTE
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        let galerie = ligne_tronquee(
-                            ui,
-                            nom,
-                            egui::FontId::proportional(14.0),
-                            couleur,
-                            fin_nom - rect.left() - 38.0,
-                        );
-                        ui.painter().galley(
-                            egui::pos2(rect.left() + 36.0, rect.center().y - galerie.size().y / 2.0),
-                            galerie,
-                            couleur,
-                        );
-
-                        // ✕ : enregistré après la ligne, donc prioritaire dans sa zone. Dessiné au
-                        // survol de la ligne (toujours cliquable : un banc n'a pas à survoler).
-                        let zone_x = egui::Rect::from_center_size(
-                            egui::pos2(rect.right() - 15.0, rect.center().y),
-                            egui::vec2(22.0, hauteur_ligne - 8.0),
-                        );
-                        let croix = ui.interact(
-                            zone_x,
-                            egui::Id::new(("playlist-croix", i)),
-                            egui::Sense::click(),
-                        );
-                        if croix.hovered() || reponse.hovered() {
-                            if croix.hovered() {
-                                ui.painter().rect_filled(croix.rect, 6.0, s::WIDGET_SURVOL);
-                            }
-                            ui.painter().text(
-                                croix.rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                egui_phosphor::regular::X,
-                                egui::FontId::proportional(13.0),
-                                if croix.hovered() { s::TEXTE_FORT } else { s::TEXTE_SECONDAIRE },
-                            );
-                        }
-                        if croix.on_hover_text("Retirer de la playlist").clicked() {
-                            to_remove = Some(i);
-                        }
-
-                        // Clic sur la ligne (hors ✕, qui a déjà consommé le sien).
-                        if reponse.clicked() && to_remove.is_none() {
-                            to_play = Some(i);
-                        }
-                        // Glissement : la charge utile est posée au premier mouvement.
-                        if reponse.drag_started() {
-                            egui::DragAndDrop::set_payload(ctx, i);
-                        }
-                        if glisse && ui.rect_contains_pointer(rect) {
-                            cible = Some(i);
-                        }
-                        tracing::debug!(target: "kinterface", "playlist ligne {} rect {:?}", i, rect);
-                    }
-
-                    // Zone de fin de liste : elle n'existe **que** pendant un glissement.
-                    if glisse && total > 0 {
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 12.0),
-                            egui::Sense::hover(),
-                        );
-                        if ui.rect_contains_pointer(rect) {
-                            cible_fin = true;
-                        }
-                    }
-
-                    // Repère d'insertion : une barre d'accent, seulement pendant le glissement.
-                    if glisse {
-                        let pinceau = egui::Stroke::new(3.0_f32, s::ACCENT);
-                        if let Some(i) = cible {
-                            if let Some(rect) = rects.get(i) {
-                                ui.painter().hline(rect.x_range(), rect.top() + 1.0, pinceau);
-                            }
-                        } else if cible_fin {
-                            if let Some(rect) = rects.last() {
-                                ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, pinceau);
-                            }
-                        }
-                    }
-                });
-
-                // Dépôt : la charge utile n'est retirée qu'au relâchement.
-                if glisse && relache && (cible.is_some() || cible_fin) && total > 0 {
-                    if let Some(de) = egui::DragAndDrop::take_payload::<usize>(ctx) {
-                        let de = *de;
-                        let vers = if cible_fin { total - 1 } else { cible.unwrap_or(de) };
-                        if de != vers {
-                            if let Some(nouvel) = self.player.deplacer_dans_playlist(de, vers) {
-                                self.config.playlist = self.player.playlist.clone();
-                                let _ = self.config.save();
-                                tracing::info!(
-                                    "Playlist : élément {} déplacé vers {} (courant = {})",
-                                    de,
-                                    vers,
-                                    nouvel
-                                );
-                                self.annonce(&format!(
-                                    "Playlist : élément déplacé ({} → {})",
-                                    de + 1,
-                                    vers + 1
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                if let Some(i) = to_play {
-                    self.play_playlist_index(i);
-                }
-                if let Some(i) = to_remove {
-                    let retire = self
-                        .player
-                        .playlist
-                        .get(i)
-                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                        .unwrap_or_default();
-                    self.player.remove_from_playlist(i);
-                    self.config.playlist = self.player.playlist.clone();
-                    let _ = self.config.save();
-                    // Journalisé : une action sans trace est invérifiable (règle du projet).
-                    tracing::info!("Playlist : élément {} retiré ({})", i, retire);
-                    self.annonce(&format!("Playlist : retiré — {}", retire));
-                }
-
-                // Bas du volet : modes de lecture en boutons « contour » (accent si actifs),
-                // vider / ajouter à droite.
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.horizontal(|ui| {
-                        let contour = |actif: bool, texte: String| {
-                            let couleur = if actif { s::ACCENT } else { s::TEXTE };
-                            egui::Button::new(egui::RichText::new(texte).color(couleur))
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::new(1.0_f32, if actif { s::ACCENT } else { s::CONTOUR }))
-                        };
-                        let melange = self.player.shuffle();
-                        if ui
-                            .add(contour(melange, format!("{} Aléatoire", egui_phosphor::regular::SHUFFLE)))
-                            .on_hover_text(
-                                "Parcourir la liste au hasard, chaque élément une fois avant un nouveau cycle (Ctrl+A)",
-                            )
-                            .clicked()
-                        {
-                            self.basculer_aleatoire();
-                        }
-                        let repetition = self.player.repeat();
-                        let (libelle, aide_rep) = match repetition {
-                            crate::config::RepeatMode::Aucune => ("\u{E3F6} Répétition", "Répétition : aucune — clic : relire le fichier (Ctrl+Maj+L)"),
-                            crate::config::RepeatMode::Fichier => ("\u{E3F8} Fichier", "Répétition : le fichier — clic : relire la playlist (Ctrl+Maj+L)"),
-                            crate::config::RepeatMode::Playlist => ("\u{E3F6} Playlist", "Répétition : la playlist — clic : aucune répétition (Ctrl+Maj+L)"),
-                        };
-                        if ui
-                            .add(contour(repetition != crate::config::RepeatMode::Aucune, libelle.to_string()))
-                            .on_hover_text(aide_rep)
-                            .clicked()
-                        {
-                            self.repetition_suivante();
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.visuals_mut().button_frame = false;
-                            if ui
-                                .button(egui::RichText::new("\u{E4A6}").color(s::TEXTE_SECONDAIRE))
-                                .on_hover_text("Vider la playlist")
-                                .clicked()
-                            {
-                                self.player.playlist.clear();
-                                self.config.playlist.clear();
-                                let _ = self.config.save();
-                            }
-                            if ui
-                                .button(egui::RichText::new("\u{E3D4}").color(s::TEXTE_SECONDAIRE))
-                                .on_hover_text("Ajouter des fichiers à la playlist")
-                                .clicked()
-                            {
-                                if let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("Vidéos", &crate::utils::filtre_extensions_video()[..])
-                                    .pick_files()
-                                {
-                                    for path in paths {
-                                        self.config.playlist.push(path.clone());
-                                        self.player.add_to_playlist(path);
-                                    }
-                                    let _ = self.config.save();
-                                }
-                            }
-                        });
-                    });
-                    ui.separator();
-                });
-            });
+            .show(ctx, |ui| self.contenu_playlist(ui, ctx));
         // Largeur effectivement occupée : le contrôle qui manquait quand un nom long élargissait
         // le volet jusqu'à la moitié de la fenêtre (session 34).
         tracing::debug!(
@@ -6565,6 +6373,345 @@ impl App {
             "playlist panneau largeur {:.0}",
             panneau.response.rect.width()
         );
+    }
+
+    /// Volet playlist en plein écran : dessiné en SURIMPRESSION contre le bord droit (une
+    /// `Area`, pas un `SidePanel`), pour que la vidéo garde sa taille quand il apparaît ou
+    /// disparaît. Il suit la visibilité de la barre de lecture (`maj_visibilite_controles`) :
+    /// masqué après 2,5 s sans mouvement en lecture, revenu au moindre mouvement, même fondu.
+    /// Masquer n'affecte que l'affichage : le choix `show_playlist` ne change pas.
+    fn dessiner_playlist_surimpression(&mut self, ctx: &egui::Context) {
+        let rect_precedent = self.playlist_rect.take();
+        if !self.playlist_en_surimpression() {
+            return;
+        }
+        let Some(zone) = self.zone_centrale else { return };
+        let opacite = self.opacite_controles;
+        if opacite <= 0.0 {
+            return;
+        }
+        let marge = 16.0;
+        let largeur = LARGEUR_VOLET_SURIMPRESSION;
+        let hauteur = (zone.height() - 2.0 * marge).max(200.0);
+        let reponse = egui::Area::new(egui::Id::new("playlist_surimpression"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(zone.right(), zone.top() + marge))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_opacity(opacite);
+                egui::Frame::new()
+                    .fill(crate::style::BARRE_FOND)
+                    .stroke(egui::Stroke::new(1.0_f32, crate::style::BARRE_CONTOUR))
+                    .corner_radius(egui::CornerRadius { nw: 14, sw: 14, ne: 0, se: 0 })
+                    .inner_margin(egui::Margin { left: 10, right: 10, top: 14, bottom: 10 })
+                    .show(ui, |ui| {
+                        let l = largeur - 20.0;
+                        let h = hauteur - 24.0;
+                        ui.set_width(l);
+                        ui.set_min_height(h);
+                        ui.set_max_height(h);
+                        self.contenu_playlist(ui, ctx);
+                    });
+            });
+        let rect = reponse.response.rect;
+        self.playlist_rect = Some(rect);
+        if rect_precedent != Some(rect) {
+            // À l'apparition ou au changement seulement (pas à chaque image).
+            tracing::debug!(target: "kinterface", "playlist surimpression rect {:?}", rect);
+        }
+    }
+
+    /// Contenu du volet playlist (titre, lignes, glisser-déposer, boutons du bas), commun au
+    /// `SidePanel` (fenêtre) et à la surimpression (plein écran).
+    fn contenu_playlist(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::style as s;
+        let total = self.player.playlist.len();
+        let current = self.player.playlist_index();
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Playlist").size(15.0).strong().color(s::TEXTE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} / {}",
+                        if total == 0 { 0 } else { current.min(total - 1) + 1 },
+                        total
+                    ))
+                    .font(s::police_chiffres())
+                    .color(s::TEXTE_SECONDAIRE),
+                );
+            });
+        });
+        ui.add_space(6.0);
+
+        let mut to_play: Option<usize> = None;
+        let mut to_remove: Option<usize> = None;
+
+        // Ligne de playlist : dessinée à la main (session 34). Une seule interaction
+        // `click_and_drag` par ligne (clic = lire, glisser = déplacer) — `dnd_drag_source`
+        // avalait le clic ; le texte est tronqué par le moteur de texte ; le ✕ est
+        // enregistré APRÈS la ligne, donc au-dessus d'elle dans sa petite zone.
+        let glisse = egui::DragAndDrop::has_payload_of_type::<usize>(ctx);
+        let relache = ctx.input(|i| i.pointer.any_released());
+        let mut cible: Option<usize> = None;
+        let mut cible_fin = false;
+        let mut rects: Vec<egui::Rect> = Vec::with_capacity(total);
+        let hauteur_ligne = 36.0;
+        let duree_courante = self.player.total_duration_ms();
+        let bas_boutons = 44.0;
+
+        egui::ScrollArea::vertical()
+            .max_height((ui.available_height() - bas_boutons).max(60.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for i in 0..total {
+                let is_current = i == current;
+                let nom = self.player.playlist[i]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let largeur = ui.available_width();
+                let (rect, reponse) = ui.allocate_exact_size(
+                    egui::vec2(largeur, hauteur_ligne),
+                    egui::Sense::click_and_drag(),
+                );
+                rects.push(rect);
+
+                // Fond : ligne en cours (avec trait d'accent à gauche), survol, sinon rien.
+                if is_current {
+                    ui.painter().rect_filled(rect, 8.0, s::LIGNE_COURANTE);
+                    let trait_accent = egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), rect.top() + 7.0),
+                        egui::vec2(3.0, rect.height() - 14.0),
+                    );
+                    ui.painter().rect_filled(trait_accent, 2.0, s::ACCENT);
+                } else if reponse.hovered() {
+                    ui.painter().rect_filled(rect, 8.0, s::LIGNE_SURVOL);
+                }
+
+                // Numéro, en gris et en chiffres de chasse fixe.
+                ui.painter().text(
+                    egui::pos2(rect.left() + 26.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{}", i + 1),
+                    s::police_chiffres(),
+                    if is_current { s::ACCENT } else { s::TEXTE_SECONDAIRE },
+                );
+
+                // Durée à droite (connue pour l'élément en cours seulement : les autres
+                // ne sont pas ouverts), puis le ✕ au survol.
+                let mut fin_nom = rect.right() - 30.0;
+                if is_current && duree_courante > 0 {
+                    let g = ui.painter().layout_no_wrap(
+                        Self::format_time(duree_courante),
+                        s::police_chiffres(),
+                        s::TEXTE_SECONDAIRE,
+                    );
+                    let x = rect.right() - 30.0 - g.size().x;
+                    ui.painter().galley(
+                        egui::pos2(x, rect.center().y - g.size().y / 2.0),
+                        g,
+                        s::TEXTE_SECONDAIRE,
+                    );
+                    fin_nom = x - 8.0;
+                }
+                let couleur = if is_current {
+                    s::TEXTE_FORT
+                } else if reponse.hovered() {
+                    s::TEXTE
+                } else {
+                    ui.visuals().text_color()
+                };
+                let galerie = ligne_tronquee(
+                    ui,
+                    nom,
+                    egui::FontId::proportional(14.0),
+                    couleur,
+                    fin_nom - rect.left() - 38.0,
+                );
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 36.0, rect.center().y - galerie.size().y / 2.0),
+                    galerie,
+                    couleur,
+                );
+
+                // ✕ : enregistré après la ligne, donc prioritaire dans sa zone. Dessiné au
+                // survol de la ligne (toujours cliquable : un banc n'a pas à survoler).
+                let zone_x = egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - 15.0, rect.center().y),
+                    egui::vec2(22.0, hauteur_ligne - 8.0),
+                );
+                let croix = ui.interact(
+                    zone_x,
+                    egui::Id::new(("playlist-croix", i)),
+                    egui::Sense::click(),
+                );
+                if croix.hovered() || reponse.hovered() {
+                    if croix.hovered() {
+                        ui.painter().rect_filled(croix.rect, 6.0, s::WIDGET_SURVOL);
+                    }
+                    ui.painter().text(
+                        croix.rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        egui_phosphor::regular::X,
+                        egui::FontId::proportional(13.0),
+                        if croix.hovered() { s::TEXTE_FORT } else { s::TEXTE_SECONDAIRE },
+                    );
+                }
+                if croix.on_hover_text("Retirer de la playlist").clicked() {
+                    to_remove = Some(i);
+                }
+
+                // Clic sur la ligne (hors ✕, qui a déjà consommé le sien).
+                if reponse.clicked() && to_remove.is_none() {
+                    to_play = Some(i);
+                }
+                // Glissement : la charge utile est posée au premier mouvement.
+                if reponse.drag_started() {
+                    egui::DragAndDrop::set_payload(ctx, i);
+                }
+                if glisse && ui.rect_contains_pointer(rect) {
+                    cible = Some(i);
+                }
+                tracing::debug!(target: "kinterface", "playlist ligne {} rect {:?}", i, rect);
+            }
+
+            // Zone de fin de liste : elle n'existe **que** pendant un glissement.
+            if glisse && total > 0 {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 12.0),
+                    egui::Sense::hover(),
+                );
+                if ui.rect_contains_pointer(rect) {
+                    cible_fin = true;
+                }
+            }
+
+            // Repère d'insertion : une barre d'accent, seulement pendant le glissement.
+            if glisse {
+                let pinceau = egui::Stroke::new(3.0_f32, s::ACCENT);
+                if let Some(i) = cible {
+                    if let Some(rect) = rects.get(i) {
+                        ui.painter().hline(rect.x_range(), rect.top() + 1.0, pinceau);
+                    }
+                } else if cible_fin {
+                    if let Some(rect) = rects.last() {
+                        ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, pinceau);
+                    }
+                }
+            }
+        });
+
+        // Dépôt : la charge utile n'est retirée qu'au relâchement.
+        if glisse && relache && (cible.is_some() || cible_fin) && total > 0 {
+            if let Some(de) = egui::DragAndDrop::take_payload::<usize>(ctx) {
+                let de = *de;
+                let vers = if cible_fin { total - 1 } else { cible.unwrap_or(de) };
+                if de != vers {
+                    if let Some(nouvel) = self.player.deplacer_dans_playlist(de, vers) {
+                        self.config.playlist = self.player.playlist.clone();
+                        let _ = self.config.save();
+                        tracing::info!(
+                            "Playlist : élément {} déplacé vers {} (courant = {})",
+                            de,
+                            vers,
+                            nouvel
+                        );
+                        self.annonce(&format!(
+                            "Playlist : élément déplacé ({} → {})",
+                            de + 1,
+                            vers + 1
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(i) = to_play {
+            self.play_playlist_index(i);
+        }
+        if let Some(i) = to_remove {
+            let retire = self
+                .player
+                .playlist
+                .get(i)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_default();
+            self.player.remove_from_playlist(i);
+            self.config.playlist = self.player.playlist.clone();
+            let _ = self.config.save();
+            // Journalisé : une action sans trace est invérifiable (règle du projet).
+            tracing::info!("Playlist : élément {} retiré ({})", i, retire);
+            self.annonce(&format!("Playlist : retiré — {}", retire));
+        }
+
+        // Bas du volet : modes de lecture en boutons « contour » (accent si actifs),
+        // vider / ajouter à droite.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                let contour = |actif: bool, texte: String| {
+                    let couleur = if actif { s::ACCENT } else { s::TEXTE };
+                    egui::Button::new(egui::RichText::new(texte).color(couleur))
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::new(1.0_f32, if actif { s::ACCENT } else { s::CONTOUR }))
+                };
+                let melange = self.player.shuffle();
+                if ui
+                    .add(contour(melange, format!("{} Aléatoire", egui_phosphor::regular::SHUFFLE)))
+                    .on_hover_text(
+                        "Parcourir la liste au hasard, chaque élément une fois avant un nouveau cycle (Ctrl+A)",
+                    )
+                    .clicked()
+                {
+                    self.basculer_aleatoire();
+                }
+                let repetition = self.player.repeat();
+                let (libelle, aide_rep) = match repetition {
+                    crate::config::RepeatMode::Aucune => ("\u{E3F6} Répétition", "Répétition : aucune — clic : relire le fichier (Ctrl+Maj+L)"),
+                    crate::config::RepeatMode::Fichier => ("\u{E3F8} Fichier", "Répétition : le fichier — clic : relire la playlist (Ctrl+Maj+L)"),
+                    crate::config::RepeatMode::Playlist => ("\u{E3F6} Playlist", "Répétition : la playlist — clic : aucune répétition (Ctrl+Maj+L)"),
+                };
+                if ui
+                    .add(contour(repetition != crate::config::RepeatMode::Aucune, libelle.to_string()))
+                    .on_hover_text(aide_rep)
+                    .clicked()
+                {
+                    self.repetition_suivante();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.visuals_mut().button_frame = false;
+                    if ui
+                        .button(egui::RichText::new("\u{E4A6}").color(s::TEXTE_SECONDAIRE))
+                        .on_hover_text("Vider la playlist")
+                        .clicked()
+                    {
+                        self.player.playlist.clear();
+                        self.config.playlist.clear();
+                        let _ = self.config.save();
+                    }
+                    if ui
+                        .button(egui::RichText::new("\u{E3D4}").color(s::TEXTE_SECONDAIRE))
+                        .on_hover_text("Ajouter des fichiers à la playlist")
+                        .clicked()
+                    {
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("Vidéos", &crate::utils::filtre_extensions_video()[..])
+                            .pick_files()
+                        {
+                            for path in paths {
+                                self.config.playlist.push(path.clone());
+                                self.player.add_to_playlist(path);
+                            }
+                            let _ = self.config.save();
+                        }
+                    }
+                });
+            });
+            ui.separator();
+        });
     }
 }
 
