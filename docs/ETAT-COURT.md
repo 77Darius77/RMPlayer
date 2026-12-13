@@ -6,11 +6,11 @@ le reste est du jugement, écrit à la main et tenu à jour à chaque session.
 
 <!-- AUTO:debut — bloc régénéré par tools/etat-court.sh, ne pas éditer à la main -->
 ```
-Généré le            2026-10-25 23:16
-Code                 32496 lignes, 30 modules (src/)
-Bancs de contrôle    50 (tools/tout-verifier.sh)
+Généré le            2026-12-13 20:17
+Code                 37985 lignes, 34 modules (src/)
+Bancs de contrôle    51 (tools/tout-verifier.sh)
 Dernière suite       2026-10-25 23:15 — 785 contrôles, 0 échec(s), 50 bancs
-Tests unitaires      210 (cargo test --release)
+Tests unitaires      261 (cargo test --release)
 Avertissements       0 (cargo build --release)
 Dernière archive     rmplayer-2026-10-25-session37c.tar.gz — 115 fichiers, 713 Ko
 FFmpeg               7.1.3 (/opt/ffmpeg-7.1)
@@ -20,10 +20,35 @@ FFmpeg               7.1.3 (/opt/ffmpeg-7.1)
   HDR (libplacebo)   oui (Vulkan)
 ```
 <!-- AUTO:fin -->
-> **Tout est vérifié** : dernière suite complète **2026-10-25 23:15 — 785 contrôles,
-> 0 échec, 50 bancs** (lancée depuis un shell Wayland brut, voir piège 114), 210 tests
-> unitaires, 0 avertissement de code. **Session 37 : les lots 1 à 5 de
-> `docs/PROCHAINES-FONCTIONS.md` sont faits** (récents, boucle A-B, export/import, style des
+> ### Session 38 (12-13 déc. 2026) — 18 commits sur `main`
+>
+> - **Décodage vidéo hors du fil de l'interface** : fil `rmplayer-decodage` (un paquet à la fois,
+>   audio entretenu), file d'images prêtes **bornée en octets**, images d'une génération périmée
+>   jetées ; tour d'interface max pendant des sauts 2 572 → 25 ms en 4K (piège 141).
+> - **Affichage sans copie** : texture envoyée **seulement à la nouvelle image** ; **rendu YUV 8/10
+>   bits par shader glow** (NV12/YUV420P, P010/YUV420P10 en R16 avec tramage) ; **dmabuf VA-API →
+>   EGLImage sous Wayland**, actif par défaut, aussi en fenêtre réduite (`scale_vaapi` exporté) ;
+>   seuils glibc au démarrage, `SWS_ACCURATE_RND` seulement s'il sert. Réglages
+>   `video.rendu_yuv`, `video.affichage_dmabuf` (repli automatique). Étude : `docs/ETUDE-RENDU-YUV.md`.
+> - **Finition de l'interface** : icônes Phosphor, thème posé seulement au changement, 26
+>   extensions vidéo unifiées.
+> - **Refonte visuelle** (`src/style.rs`) : thème maison (bleu nuit, accent #6E9BFF), **barre de
+>   lecture flottante** auto-masquée après 2,5 s (option `interface.masquage_auto_barre`),
+>   accueil en carte avec 5 récents et reprise, playlist redessinée.
+> - **Plein écran** : barre et playlist **en surimpression**, masquées ensemble et rendues au
+>   moindre mouvement (trois sources de détection) ; barre calée sur la zone du panneau central
+>   bornée à la fenêtre, paliers pour petites largeurs ; plein écran décidé par KWin adopté.
+> - **`tools/audit-ui.sh`** lit les rectangles des boutons dans le journal (`kinterface`), plus
+>   par pixels : 54 réussites, 0 échec.
+>
+> **Ce qui a été vérifié cette session, et ce qui ne l'a pas été** : build 0 avertissement,
+> 261 tests unitaires, `tools/audit-ui.sh` seul, bancs de rendu (`verif-rendu-yuv`, `verif-hdr`)
+> et essais en KWin Wayland isolé. **La suite complète `tools/tout-verifier.sh` n'a PAS été
+> relancée depuis le 2026-10-25** (ligne « Dernière suite » du bloc ci-dessus) : à relancer
+> avant d'affirmer que tout est vert.
+>
+> **État des fonctions (session 37)** : les lots 1 à 5 de
+> `docs/PROCHAINES-FONCTIONS.md` sont faits (récents, boucle A-B, export/import, style des
 > sous-titres, langues, couleur, glisser, rogner, signets, souris, décodeur, icône de
 > notification, démarrage automatique, priorité, cadence) ainsi que, du lot 6, les thèmes
 > externes et l'alphabet des sous-titres. **Non faits, avec la raison ligne par ligne** : C4
@@ -59,7 +84,7 @@ Contreparties assumées, vérifiées : le filtre du pilote est plus doux que Lan
 (PSNR 30,7 dB) → la case à cocher rend Lanczos ; `procamp_vaapi` n'existe pas sur ce pilote
 → luminosité/contraste/saturation restent sur le CPU.
 
-## Fait récemment (sessions 32-37)
+## Fait récemment (sessions 32-38)
 
 | Chantier | Ce qui marche | Preuve |
 |---|---|---|
@@ -114,6 +139,14 @@ externe.
 
 Depuis le fil de décodage, un huitième : **ne jamais reprendre le verrou du lecteur dans
 l'interface** — il est pris une fois par tour d'`update()`, tout passe par `self.player` (piège 141).
+
+Trois de plus, rencontrés en session 38 :
+- **Deux rmplayer ouverts se partagent les commandes MPRIS** (touches média, widget) : en essai,
+  n'en garder qu'un.
+- **`run.sh` lance le binaire de `main`**, pas celui d'une branche de test ou d'un worktree
+  `.wt-*` : lancer le binaire du worktree directement.
+- **Écran 21:9 en mode « Rogner »** : l'image est plus grande que la fenêtre (2560×1440 dans
+  2560×1080) ; tout ce qui se cale sur le rectangle de l'image sort de l'écran.
 
 Les **141 pièges**, avec le détail de chacun, sont en **§4 de `docs/AVANCEMENT.md`** — c'est la
 seule section longue qu'il vaut la peine de parcourir avant d'écrire du code.
