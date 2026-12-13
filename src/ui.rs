@@ -113,6 +113,11 @@ pub struct App {
     barre_rect: Option<egui::Rect>,
     /// Dernier mouvement, clic ou molette de la souris : départ du masquage automatique.
     derniere_activite_souris: std::time::Instant,
+    /// Position du pointeur vue au tour précédent : un changement compte comme un mouvement,
+    /// même si `pointer.delta()` est nul (voir `dessiner_barre_lecture`).
+    derniere_pos_souris: Option<egui::Pos2>,
+    /// Visibilité de la barre au tour précédent : sert seulement à journaliser les transitions.
+    barre_visible: Option<bool>,
     /// Fichiers récents de l'accueil, avec leur position de reprise. Relus quand l'accueil
     /// s'affiche, pas à chaque image (le fichier des positions est sur le disque).
     recents_accueil: Option<Vec<(PathBuf, Option<u64>)>>,
@@ -926,6 +931,8 @@ impl App {
             zone_centrale: None,
             barre_rect: None,
             derniere_activite_souris: std::time::Instant::now(),
+            derniere_pos_souris: None,
+            barre_visible: None,
             recents_accueil: None,
             hauteur_accueil: 0.0,
             always_on_top: false,
@@ -5817,15 +5824,27 @@ impl App {
         let Some(zone) = self.zone_centrale else { return };
 
         // --- Masquage automatique ---
-        let (activite, pointeur) = ctx.input(|i| {
+        // Le mouvement est reconnu de trois façons, chacune suffisante : le déplacement calculé
+        // par egui (`pointer.delta()`), un événement brut `PointerMoved`/`MouseMoved` de ce tour,
+        // ou une position différente de celle du tour précédent. Une seule source suffisait en
+        // X11 ; la redondance couvre les pilotes et compositeurs qui livrent le mouvement par
+        // l'un des canaux seulement (mouvement relatif sans position, curseur masqué…).
+        let (delta, evenement, pressions, pointeur, plein_ecran_wm) = ctx.input(|i| {
             (
-                i.pointer.delta() != egui::Vec2::ZERO
-                    || i.pointer.any_pressed()
+                i.pointer.delta() != egui::Vec2::ZERO,
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_))
+                }),
+                i.pointer.any_pressed()
                     || i.pointer.any_down()
                     || i.smooth_scroll_delta != egui::Vec2::ZERO,
                 i.pointer.latest_pos(),
+                i.viewport().fullscreen,
             )
         });
+        let deplace = pointeur.is_some() && pointeur != self.derniere_pos_souris;
+        self.derniere_pos_souris = pointeur;
+        let activite = delta || evenement || deplace || pressions;
         if activite {
             self.derniere_activite_souris = std::time::Instant::now();
         }
@@ -5834,13 +5853,40 @@ impl App {
             .zip(barre_precedente)
             .is_some_and(|(p, r)| r.expand(8.0).contains(p));
         // En plein écran sans « contrôles toujours visibles », la barre ne vient qu'au mouvement
-        // de la souris (avant : jamais). Sinon : masquage pendant la lecture seulement, si
-        // l'option est active ; en pause ou à l'arrêt, elle reste.
+        // de la souris. Sinon : masquage pendant la lecture seulement, si l'option est active ;
+        // en pause ou à l'arrêt, elle reste.
         let plein_ecran_discret = self.fullscreen && !interface.controls_always_visible;
         let masquable =
             plein_ecran_discret || (interface.masquage_auto_barre && etat == PlayerState::Playing);
         let retenue = sur_barre || self.seek_preview.is_some();
         let visible = !masquable || retenue || ecoule < DELAI_MASQUAGE_BARRE;
+        if self.barre_visible != Some(visible) {
+            // Une ligne par transition (jamais par image) : c'est ce qui permet de dire, sur un
+            // bureau réel, si le mouvement de la souris arrive jusqu'au lecteur.
+            let raison = if !visible {
+                "inactivité de la souris"
+            } else if !masquable {
+                "barre non masquable"
+            } else if retenue {
+                "pointeur sur la barre ou glissement en cours"
+            } else if activite {
+                "mouvement de la souris"
+            } else {
+                "délai de masquage non écoulé"
+            };
+            tracing::debug!(
+                target: "kinterface",
+                "barre de lecture {} ({raison}) — plein écran {} (gestionnaire : {:?}), \
+                 discret {plein_ecran_discret}, état {:?}, souris : delta {delta} évén. {evenement} \
+                 position {deplace} pressions {pressions}, pointeur {:?}",
+                if visible { "visible" } else { "masquée" },
+                self.fullscreen,
+                plein_ecran_wm,
+                etat,
+                pointeur,
+            );
+            self.barre_visible = Some(visible);
+        }
         if masquable && visible && !retenue {
             // En pause, egui est passif : sans ce réveil, la barre ne se masquerait jamais.
             ctx.request_repaint_after(
