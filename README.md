@@ -1,11 +1,33 @@
+<p align="center">
+  <img src="icon.png" alt="Icône de RMPlayer" width="96" height="96">
+</p>
+
 # RMPlayer — Rust Media Player
 
+[![Licence : MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+
 Lecteur vidéo pour Linux, écrit en **Rust**, s'appuyant directement sur **FFmpeg 7.x**
-(libav + libswscale + libswresample) et **egui/eframe** pour l'interface, **cpal** pour
-l'audio (PipeWire / PulseAudio / ALSA).
+(libav + libswscale + libswresample) et **egui/eframe** (rendu OpenGL) pour l'interface,
+**cpal** pour l'audio (PipeWire / PulseAudio / ALSA).
 
 Objectif : les fonctionnalités d'un lecteur de bureau complet, sans dépendre d'un lecteur
 externe ni d'un moteur web.
+
+**Architecture.** Le démultiplexage et le décodage vidéo tournent dans un fil dédié
+(`rmplayer-decodage`) : l'interface ne décode plus rien et reste fluide pendant les sauts,
+même en 4K. L'image décodée part au GPU **sans conversion par le processeur** quand c'est
+possible : plans YUV 8 ou 10 bits convertis par un shader OpenGL, et, en décodage VA-API sous
+Wayland, surface du décodeur affichée **sans aucune copie** (dmabuf → EGLImage). Repli
+automatique sur la conversion CPU dès qu'un filtre, un shader ou le HDR l'exige.
+
+**Interface.** Thème sombre maison (bleu nuit, accent bleu), écran d'accueil en carte avec
+les fichiers récents, **barre de lecture flottante** qui s'efface après 2,5 s sans mouvement,
+playlist latérale, plein écran où barre et playlist reviennent au moindre geste de la souris.
+
+| Accueil | Lecture | Préférences |
+|---|---|---|
+| [![Écran d'accueil : carte d'ouverture et fichiers récents](docs/captures/accueil.png)](docs/captures/accueil.png) | [![Lecture : barre flottante avec chapitres et playlist ouverte](docs/captures/lecture.png)](docs/captures/lecture.png) | [![Préférences, section Interface : masquage automatique de la barre](docs/captures/preferences.png)](docs/captures/preferences.png) |
+| Carte d'ouverture et récents (reprise à la position quittée) | Barre flottante, repères de chapitres, playlist ouverte (`L`) | *Préférences ▸ Interface* : masquage automatique de la barre |
 
 ---
 
@@ -19,12 +41,14 @@ cargo build --release
 
 | Élément | Détail |
 |---|---|
-| FFmpeg | 7.1 installé dans `/opt/ffmpeg-7.1` (voir `.cargo/config.toml`) |
+| FFmpeg | 7.1 installé dans `/opt/ffmpeg-7.1` (voir `.cargo/config.toml`), avec ses en-têtes ; la liaison passe par `ffmpeg-sys-next`, qui demande **clang** (`libclang`, pour `bindgen`) à la compilation. Pour le HDR et les shaders : FFmpeg compilé avec `--enable-libplacebo --enable-libzimg --enable-vulkan` ; pour l'AV1 logiciel : `--enable-libdav1d` |
 | Audio | PipeWire, PulseAudio ou ALSA. La **sélection de la sortie** par son nom demande PipeWire et ses outils `pw-dump` / `pw-metadata` (sans eux : sortie par défaut et sorties ALSA directes) |
-| Affichage | X11 ou Wayland |
+| Affichage | X11 ou Wayland, OpenGL. L'**affichage sans copie** demande une session Wayland (contexte EGL) offrant `EGL_EXT_image_dma_buf_import`, et VA-API ; sans eux, repli automatique |
+| GPU (optionnel) | **Vulkan** + `libplacebo` pour la conversion HDR et les shaders de pixels ; **VA-API** (Mesa) pour le décodage matériel |
+| DVD (optionnel) | `libdvdread` (paquet `libdvdread8` / `libdvdread4`), chargée à l'exécution ; `libdvdcss` pour un disque chiffré |
 
 > Le profil `release` conserve volontairement `debug = "line-tables-only"` et
-> `strip = false` : le binaire est plus gros (~52 Mo) mais les rapports de crash sont
+> `strip = false` : le binaire est plus gros (~67 Mo) mais les rapports de crash sont
 > exploitables (`addr2line`). Voir `docs/AVANCEMENT.md` §6.1.
 
 ---
@@ -142,7 +166,7 @@ continue alors sans son (avertissement « lecture vidéo seule »).
 | `H` | Décodage matériel ↔ logiciel |
 
 Cette table est celle de `src/raccourcis.rs` : **tous** ces raccourcis (clavier et souris) se
-réaffectent dans *Préférences ▸ Raccourcis*, et l'aide `F1` affiche ceux qui sont réellement actifs.
+réaffectent dans *Préférences ▸ Raccourcis clavier et souris*, et l'aide `F1` affiche ceux qui sont réellement actifs.
 `Clic sur la barre` de progression place la lecture à la position cliquée (ou glisser).
 
 Les fenêtres *Préférences*, *Aide des raccourcis*, *Statistiques* et *À propos* se ferment par
@@ -265,6 +289,34 @@ avec `--enable-libdav1d` (session 31). C'était nécessaire — le décodeur nat
 échoue sur un AV1 réel (« Error submitting packet to decoder: Function not implemented »),
 et `av1dec` exige l'accélération matérielle. Le repli logiciel n'est donc plus une limite.
 
+### Affichage sans copie et rendu YUV
+
+Le décodage vidéo a quitté le fil de l'interface : le fil `rmplayer-decodage` lit et décode un
+paquet à la fois et remplit une file d'images prêtes **bornée en octets** ; les images d'une
+génération périmée (après un saut) sont jetées. Mesuré en 4K pendant une série de sauts : le
+tour d'interface le plus long passe de 2 572 à 25 ms.
+
+Pour l'affichage, trois chemins, du plus économe au plus général — le journal dit lequel
+sert (« Chemin d'affichage : … ») :
+
+1. **dmabuf → EGLImage** (`video.affichage_dmabuf`, actif par défaut) : en décodage VA-API, sans
+   filtre ni réduction par le processeur, la surface décodée est exportée en dmabuf et importée
+   telle quelle dans une texture OpenGL — **aucune copie** par le processeur, aussi en fenêtre
+   réduite (la réduction `scale_vaapi` est exportée elle aussi). Demande un contexte EGL (Wayland)
+   avec `EGL_EXT_image_dma_buf_import` ; la première image importée est comparée à sa copie, et
+   au moindre refus le lecteur retombe sur le chemin suivant.
+2. **Rendu YUV** (`video.rendu_yuv`, actif par défaut) : les plans YUV 8 bits (NV12, YUV420P) ou
+   10 bits (P010, YUV420P10, textures `R16` avec le tramage choisi) sont envoyés tels quels et un
+   shader fait la conversion en RVB, avec la même matrice et la même plage que swscale. Mesuré :
+   décodage 1080p VA-API −71 % de CPU, 2,7 fois moins d'octets par image.
+3. **RGBA par le CPU** (`sws_scale`) : dès qu'un filtre d'image, un shader de pixels, le HDR ou le
+   débanding GPU est actif, ou si les deux réglages sont coupés.
+
+Réglages dans *Préférences ▸ Vidéo* (« Conversion couleur par le GPU (YUV) », « Affichage sans
+copie (dmabuf) », pris en compte au prochain média). L'étude complète, mesures et commandes :
+**[docs/ETUDE-RENDU-YUV.md](docs/ETUDE-RENDU-YUV.md)**. Bancs : `tools/verif-rendu-yuv.sh`,
+`tools/verif-dmabuf.sh`.
+
 ### Choisir la sortie audio
 
 Le lecteur propose les **vraies sorties du système** par leur nom (enceinte Bluetooth, casque,
@@ -365,6 +417,17 @@ adresse » restent dans le lecteur. Mesuré côté système : `tools/verif-fenet
 
 ### Au quotidien
 
+- **Barre de lecture flottante** : position, repères de chapitres, lecture/pause, volume,
+  vitesse, sous-titres, playlist et plein écran dans une seule barre posée sur l'image. Elle
+  s'efface après **2,5 s sans mouvement** de la souris et revient au moindre geste ; décochez
+  *Préférences ▸ Interface ▸ « Masquer la barre de lecture après 2,5 s sans mouvement »*
+  (`interface.masquage_auto_barre`) pour la garder affichée.
+- **Accueil** : sans média, une carte « Glissez une vidéo ici » (ouvrir un fichier ou une
+  adresse) et, dessous, les **5 derniers fichiers** ouverts — un clic reprend la lecture là où
+  on l'avait quittée.
+- **Plein écran** (`F`, `Entrée`, `F11`) : la barre et la playlist passent **en surimpression**,
+  se masquent ensemble et reviennent au moindre mouvement de la souris ; un plein écran décidé
+  par le gestionnaire de fenêtres (KWin) est adopté tel quel.
 - **Fichiers récents** (menu *Fichier*, 10 entrées, « effacer ») ; reprise à la position quittée.
 - **À la fin d'un fichier** (menu *Lecture*, panneau de playlist, *Préférences ▸ Lecture*, MPRIS) :
   - **répétition** — aucune (la liste s'arrête à sa fin), **un fichier** (relu en boucle) ou **toute la
@@ -406,18 +469,20 @@ Fenêtre organisée en **sections dépliables** — `src/settings.rs`, table `SE
 s'écarte des valeurs par défaut, et deux boutons « tout déplier / tout replier » sont en
 tête. Tous les réglages affichés sont **réellement appliqués** :
 
-- **Interface** : thème, titre, barre de progression, contrôles en plein écran, OSD et sa
-  durée, **captures d'écran** (dossier, format, qualité, taille, nom : voir plus bas) ;
-- **Vidéo** : décodage matériel VA-API, méthode de mise à l'échelle (Lanczos, Bicubique,
-  Bilinéaire, Moyenne de zone, Plus proche voisin) et **mode de décodage constaté** ;
+- **Interface** : thème, titre, barre de progression, contrôles en plein écran, **masquage
+  automatique de la barre de lecture** après 2,5 s sans mouvement, OSD et sa durée, **captures
+  d'écran** (dossier, format, qualité, taille, nom : voir plus haut) ;
+- **Vidéo** : décodage matériel VA-API, réduction d'échelle par le GPU, **conversion couleur par
+  le GPU (YUV)** et **affichage sans copie (dmabuf)** (voir plus haut), méthode de mise à
+  l'échelle (Lanczos, Bicubique, Bilinéaire, Moyenne de zone, Plus proche voisin), **mode de
+  décodage constaté**, **netteté** (3 niveaux), **rotation** 0/90/180/270°, **miroir**,
+  **zoom numérique** 1–4× ;
 - **Image — filtres** : détramage, désentrelacement (`bwdif` par défaut, `yadif` au choix,
   départagés par mesure : +2,4 dB sur une image immobile et −15 % de temps de calcul pour
   `bwdif`), débruitage (0–3), luminosité,
   contraste, saturation, gamma, retour aux valeurs neutres ; sous-bloc **Avancé** avec le
   rayon et le seuil du détramage, la parité des trames, et la **chaîne FFmpeg réellement
   construite** ;
-- **Vidéo** : en plus du décodage et de la mise à l'échelle — **netteté** (3 niveaux),
-  **rotation** 0/90/180/270°, **miroir**, **zoom numérique** 1–4× ;
 - **Audio** : **sortie** choisie parmi les vraies sorties du système (enceinte, casque, écran — par leur nom lisible, changement **en cours de lecture** sans coupure : menu Audio, préférences ou **Ctrl+Maj+J**), volume maximal, volume courant, muet,
   **égaliseur 18 bandes** (profils + courbe personnalisée, réglages en dB), **normaliseur
   de volume**, **mode nuit**, **réduction de bruit** (3 niveaux), **élargissement stéréo**,
@@ -444,12 +509,12 @@ tête. Tous les réglages affichés sont **réellement appliqués** :
 - **Clic droit** : menu contextuel sur l'image — aspect, miroirs, rotation, recadrage,
   vitesse, sous-titres, préférences.
 - **Raccourcis personnalisables** : clavier **et** souris (molette, clic du milieu,
-  double-clic). *Réglages ▸ Raccourcis clavier et souris* : capture directe de la
+  double-clic). *Préférences ▸ Raccourcis clavier et souris* : capture directe de la
   combinaison, remise au défaut, conflits signalés. L'aide `F1` affiche les raccourcis
   réellement actifs.
 - **Recadrage en deux temps** : on **règle** (l'image d'origine s'affiche, la partie retirée
   est assombrie et la partie conservée encadrée avec ses dimensions), puis on **valide**
-  — « ✔ Valider le recadrage » dans le menu contextuel ou les préférences, ou la touche
+  — « Valider le recadrage » dans le menu contextuel ou les préférences, ou la touche
   `R`, ou `Entrée`. Le recadrage s'applique alors réellement ; « ↺ Régler à nouveau »
   réaffiche l'image d'origine pour ajuster.
 - **Miroir horizontal** (`Ctrl+H`) et vertical (`Ctrl+Maj+H`), cumulables.
@@ -612,6 +677,8 @@ Le dispositif est autonome et **préserve le core dump** du système.
 - **[docs/HDR.md](docs/HDR.md)** — la chaîne HDR et ses limites.
 - **[docs/OPTIMISATION.md](docs/OPTIMISATION.md)** — où part le temps
   (mesuré) et le plan d'optimisation chiffré.
+- **[docs/ETUDE-RENDU-YUV.md](docs/ETUDE-RENDU-YUV.md)** — rendu YUV par shader et affichage
+  sans copie (dmabuf → EGLImage) : étude, étapes et mesures.
 - **[docs/ETAT-TECHNIQUE.md](docs/ETAT-TECHNIQUE.md)** — environnement, API du moteur,
   procédure de diagnostic.
 
@@ -625,9 +692,10 @@ L'inventaire complet, avec les preuves, est tenu dans
 - le **retard du périphérique** n'est pas toujours annoncé par le greffon ALSA (0 ms ici
   avec PipeWire) : la synchronisation image/son est alors corrigée du tampon, mais pas du
   retard de la carte elle-même (sur un casque Bluetooth, cela peut représenter ~200 ms) ;
-- une source réseau **muette** (connexion acceptée, aucune réponse) fige l'interface au
-  plus 3 s par lecture (10 s à l'ouverture) : le démultiplexeur travaille dans le fil
-  d'interface, faute d'être déporté dans un thread ;
+- une source réseau **muette** (connexion acceptée, aucune réponse) : le démultiplexage est
+  maintenant dans le fil `rmplayer-decodage`, mais l'interface peut encore attendre ce fil sur
+  le verrou qu'ils partagent pendant l'attente réseau (au plus 3 s par lecture, 10 s à
+  l'ouverture) — non mesuré depuis le déplacement du décodage ;
 - si la **piste audio se termine avant la vidéo**, la fin du film repasse au temps mural
   (l'horloge audio est abandonnée après 250 ms de silence) ;
 - après un **saut de position**, un sous-titre image (PGS/DVD) déjà commencé n'apparaît
@@ -733,6 +801,15 @@ renvoie au banc d'essai qui la vérifie.
 | `vivacite.sh <journal> [écran] [délai_s]` | Détecteur de gel : prouve que la boucle d'événements traite encore des messages |
 | `test-vivacite.sh [écran]` | Vérifie que le détecteur de gel **détecte** vraiment (gel volontaire par `SIGSTOP`, puis reprise) |
 | `diag-gel.sh <touche> <fichier> [écran] [s]` | Reproduit un gel et en donne la **pile complète** : lance sous `gdb` (obligatoire avec `ptrace_scope=1`), envoie la touche, fige par `SIGSTOP`, puis signale un interblocage de verrou egui et la ligne `src/ui.rs` fautive |
+| `verif-rendu-yuv.sh [écran]` | **Rendu YUV** : la conversion couleur par le GPU donne la même image que la conversion CPU (BT.709/BT.601, plages limitée et complète, NV12, 10 bits P010/YUV420P10 avec tramage), bascule vers le chemin RGBA quand un filtre l'exige, saut en pause, capture — mesuré sur la vraie fenêtre |
+| `verif-dmabuf.sh` | **Affichage sans copie** : dans un KWin Wayland virtuel (aucune fenêtre sur le bureau), image dmabuf identique à la copie (8 et 10 bits, fenêtre réduite, plein écran, 4K, désentrelacement), replis forcés, absence de fuite de descripteurs au redimensionnement, mesure informative du CPU — 16 contrôles ; ignoré sans VA-API ni `kwin_wayland` |
+| `sante-hdr.sh` | **Santé du chemin GPU du HDR** (≈ 10 s) : à lancer après une mise à jour de Mesa, du pilote ou du noyau ; vérifie l'environnement, pas une fonction (hors suite) |
+| `compte-pixels-clairs.py <image.png>` | Compte les pixels clairs d'une capture : distingue une fenêtre dessinée d'une fenêtre vide, sans dépendre du contenu exact |
+
+**En chiffres** (fiche `docs/ETAT-COURT.md`, régénérée par `tools/etat-court.sh`) : **261 tests
+unitaires** (`cargo test --release`), **51 bancs** dans `tout-verifier.sh` ; la dernière suite
+complète date du **2026-10-25** : **785 contrôles, 0 échec** (`docs/DERNIERE-SUITE.txt`). Elle n'a
+pas été relancée depuis la session 38 : seuls `audit-ui.sh` et les bancs de rendu l'ont été.
 
 ---
 
@@ -742,7 +819,9 @@ renvoie au banc d'essai qui la vérifie.
 src/
 ├── main.rs          Point d'entrée : journal, migration des données, rapport de crash, ligne de commande, eframe
 ├── player.rs        Moteur FFmpeg : démux, décodage, cadence, seek, playlist, pistes, filtres
-├── ui.rs            Interface egui : menus, contrôles, OSD, playlist, sous-titres, plein écran
+├── decodage.rs      Fil de décodage vidéo (rmplayer-decodage) : file d'images bornée en octets
+├── ui.rs            Interface egui : menus, accueil, barre flottante, OSD, playlist, plein écran
+├── style.rs         Style maison : couleurs nommées, arrondis, espacements, tailles de texte
 ├── settings.rs      Fenêtre Préférences (sections dépliables)
 ├── fenetre.rs       Fenêtres flottantes détachables (vraies fenêtres système)
 ├── raccourcis.rs    Table unique des raccourcis clavier et souris, personnalisable
@@ -767,7 +846,9 @@ src/
 ├── vignettes.rs     Vignettes de la barre de progression
 ├── migration.rs     Reprise des données de l'ancien nom (KPlayer)
 ├── crash.rs         Rapport de crash sûr (handler de signal async-signal-safe)
-├── renderer.rs      Transport des images RGBA vers egui
+├── renderer.rs      Image en attente d'affichage (RGBA, plans YUV ou surface dmabuf) vers egui
+├── rendu_yuv.rs     Conversion YUV → RVB par shader OpenGL (8 et 10 bits, tramage)
+├── rendu_dmabuf.rs  Import des surfaces VA-API exportées en dmabuf (EGLImage, sans copie)
 ├── x11.rs           Fenêtre toujours au-dessus (X11)
 ├── utils.rs         Utilitaires (formatage, types MIME)
 ```
@@ -777,7 +858,7 @@ src/
 ## Versions et sauvegardes
 
 Le projet est sous **git** (branche `main` ; une branche `fonction/<nom>` par fonction, fusionnée
-avec `--no-ff` ; étiquettes `session36`, `session37`…) et publié sur
+avec `--no-ff` ; étiquettes `session36` à `session38`) et publié sur
 <https://github.com/77Darius77/RMPlayer>. Des archives horodatées complètent le dépôt dans
 `sauvegardes/` (non suivi par git) :
 
