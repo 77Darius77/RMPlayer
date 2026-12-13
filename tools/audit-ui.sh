@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
 # audit-ui.sh — vérifie les commandes de l'interface en conditions réelles.
 #
-# Principe : on ne devine AUCUNE coordonnée. La fenêtre est placée à une taille
-# connue, photographiée, et les zones de boutons sont détectées dans l'image de la
-# barre de contrôles. Chaque clic est ensuite validé par le journal du lecteur :
-# sans la ligne attendue, le test échoue (aucune présomption de réussite).
+# Principe : on ne devine AUCUNE coordonnée. La barre de lecture flottante journalise
+# la géométrie de chacune de ses commandes (target `kinterface`, niveau debug) :
+#   barre-bouton « lecture » rect [[x1 y1] - [x2 y2]]
+#   progression rect [[x1 y1] - [x2 y2]] duree N
+# L'audit relit ces rectangles (comme tools/audit-menus.sh pour les menus) et clique
+# en leur centre. Chaque clic est ensuite validé par le journal du lecteur : sans la
+# ligne attendue, le test échoue (aucune présomption de réussite).
+#
+# Masquage automatique de la barre (2,5 s sans mouvement pendant la lecture) : la
+# configuration isolée le désactive (`masquage_auto_barre: false`). C'est la voie
+# robuste : aucun contrôle ne dépend d'une course entre le délai de masquage et la
+# durée d'un clic xdotool. En plus, avant chaque clic, la souris est bougée sur la
+# vidéo (`reveler_barre`) : la barre revient même là où l'option ne joue pas (plein
+# écran discret), et les rectangles sont relus APRÈS ce mouvement.
 #
 # Usage : tools/audit-ui.sh <fichier1> [fichier2] [écran]
 #   fichier2 permet de tester la navigation de playlist (⏮ / ⏭).
 
 set -u
-cd /media/blaise/LINUX_DATA/lecteur-linux
+# Le binaire testé est celui du dépôt qui contient ce script (dossier principal ou
+# worktree) : un audit lancé depuis un worktree ne doit pas tester un autre binaire.
+cd "$(dirname "$(readlink -f "$0")")/.."
 export LD_LIBRARY_PATH=/opt/ffmpeg-7.1/lib
 export XDG_RUNTIME_DIR=/run/user/1000
 export RUST_LOG=rmplayer=info,kinterface=debug
@@ -19,7 +31,6 @@ FILE1="${1:?usage: audit-ui.sh <fichier1> [fichier2] [écran]}"
 FILE2="${2:-}"
 DISP="${3:-:0}"
 LOG=/tmp/audit-ui.log
-SHOT=/tmp/audit-ui-barre.png
 GEOM=/tmp/audit-ui-geom
 WIN_W=1280
 WIN_H=720
@@ -61,7 +72,8 @@ json.dump({
     "subtitles": {"auto_load": True, "font_size": 24.0, "default_language": "fr"},
     "interface": {"dark_theme": True, "show_osd": True, "osd_duration": 3000,
                   "show_progress_bar": True, "controls_always_visible": False,
-                  "show_title": False, "screenshots_dir": "/tmp/audit-ui-captures"},
+                  "show_title": False, "screenshots_dir": "/tmp/audit-ui-captures",
+                  "masquage_auto_barre": False},
     "playback": {"resume": False},
     "playlist": [],
 }, open(sys.argv[1], "w"), indent=2, ensure_ascii=False)
@@ -108,23 +120,99 @@ DISPLAY=$DISP xdotool mousemove $((X + WIN_W / 2)) $((Y + WIN_H / 2))
 DISPLAY=$DISP xdotool windowfocus --sync "$WID" 2>/dev/null || true
 sleep 1
 
-# --- détection des zones de boutons dans la barre du bas ---
-DISPLAY=$DISP ffmpeg -hide_banner -loglevel error -f x11grab -video_size ${WIN_W}x${WIN_H} \
-    -i "$DISP+$X,$Y" -frames:v 1 -y "$SHOT"
-mapfile -t ZONES < <(python3 "$(dirname "$(readlink -f "$0")")/zones-barre.py" "$SHOT" "$WIN_W" "$WIN_H")
-echo "zones détectées dans la barre : ${ZONES[*]:-aucune}"
+# --- Géométrie de la barre de lecture, lue dans le journal ---
+# `rect_barre <nom> [repère]` : centre (x y, relatif à la fenêtre) du DERNIER rectangle
+# journalisé pour le bouton <nom>, parmi les lignes postérieures au repère (numéro de
+# ligne du journal ; 0 = tout le journal). Vide si le bouton n'a jamais été dessiné.
+rect_barre() {
+    python3 - "$LOG" "$1" "${2:-0}" <<'PYRECT'
+import re, sys
+journal, nom, depuis = sys.argv[1], sys.argv[2], int(sys.argv[3])
+motif = re.compile(r"barre-bouton « (.*?) » rect \[\[([\d.-]+) ([\d.-]+)\] - \[([\d.-]+) ([\d.-]+)\]\]")
+dernier = None
+for n, ligne in enumerate(open(journal, encoding="utf-8", errors="ignore"), 1):
+    if n <= depuis:
+        continue
+    m = motif.search(ligne)
+    if m and m.group(1) == nom:
+        dernier = [float(v) for v in m.groups()[1:]]
+if dernier:
+    x1, y1, x2, y2 = dernier
+    print(int((x1 + x2) / 2), int((y1 + y2) / 2))
+PYRECT
+}
+# `rect_progression [repère]` : « x1 x2 y » de la piste de progression (y = milieu).
+rect_progression() {
+    python3 - "$LOG" "${1:-0}" <<'PYRECT'
+import re, sys
+journal, depuis = sys.argv[1], int(sys.argv[2])
+motif = re.compile(r"progression rect \[\[([\d.-]+) ([\d.-]+)\] - \[([\d.-]+) ([\d.-]+)\]\]")
+dernier = None
+for n, ligne in enumerate(open(journal, encoding="utf-8", errors="ignore"), 1):
+    if n > depuis:
+        m = motif.search(ligne)
+        if m:
+            dernier = [float(v) for v in m.groups()]
+if dernier:
+    x1, y1, x2, y2 = dernier
+    print(int(x1), int(x2), int((y1 + y2) / 2))
+PYRECT
+}
+# `reveler_barre` : petit mouvement de souris sur la vidéo (au tiers haut, loin de la
+# barre), ce qui fait réapparaître la barre si elle s'était masquée. Renvoie (echo) le
+# repère de journal pris AVANT le mouvement : les rectangles relus ensuite sont ceux
+# de la barre visible, à la géométrie courante de la fenêtre.
+reveler_barre() {
+    rafraichir_fenetre >/dev/null 2>&1 || true
+    eval "$(DISPLAY=$DISP xdotool getwindowgeometry --shell "$WID")"
+    WIN_W=$WIDTH; WIN_H=$HEIGHT
+    local repere
+    repere=$(wc -l <"$LOG")
+    DISPLAY=$DISP xdotool mousemove $((X + WIN_W / 2)) $((Y + WIN_H / 3)); sleep 0.1
+    DISPLAY=$DISP xdotool mousemove $((X + WIN_W / 2 + 12)) $((Y + WIN_H / 3 + 8)); sleep 0.45
+    echo "$repere"
+}
+# `cible_bouton <nom>` : révèle la barre et pose BX/BY (coordonnées écran du centre).
+cible_bouton() {
+    local repere xy
+    repere=$(reveler_barre)
+    xy=$(rect_barre "$1" "$repere")
+    [ -z "$xy" ] && xy=$(rect_barre "$1" 0)
+    if [ -z "$xy" ]; then
+        echo "  (bouton « $1 » : aucun rectangle journalisé)" >&2
+        return 1
+    fi
+    read -r BX BY <<<"$xy"
+    BX=$((X + BX)); BY=$((Y + BY))
+}
+# `cible_progression <pourcentage>` : révèle la barre et pose BX/BY sur la piste.
+cible_progression() {
+    local repere r x1 x2 my
+    repere=$(reveler_barre)
+    r=$(rect_progression "$repere")
+    [ -z "$r" ] && r=$(rect_progression 0)
+    if [ -z "$r" ]; then
+        echo "  (piste de progression : aucun rectangle journalisé)" >&2
+        return 1
+    fi
+    read -r x1 x2 my <<<"$r"
+    BX=$((X + x1 + (x2 - x1) * $1 / 100)); BY=$((Y + my))
+}
 
-if [ "${#ZONES[@]}" -lt 10 ]; then
-    echo "Détection insuffisante : le test des boutons est abandonné." >&2
+DISPLAY=$DISP xdotool mousemove $((X + WIN_W / 2)) $((Y + WIN_H / 3)); sleep 1
+MANQUANTS=""
+for nom in précédent lecture suivant arrêt muet vitesse "plein écran"; do
+    xy=$(rect_barre "$nom" 0)
+    if [ -z "$xy" ]; then MANQUANTS="$MANQUANTS « $nom »"; else echo "  barre : « $nom » au centre ($xy)"; fi
+done
+PROG_INIT=$(rect_progression 0)
+echo "  barre : progression x1 x2 y = ${PROG_INIT:-absente}"
+if [ -n "$MANQUANTS" ] || [ -z "$PROG_INIT" ]; then
+    echo "Rectangles de la barre non journalisés :${MANQUANTS:- progression} — le test des boutons est abandonné." >&2
+    echo "  (le lecteur doit être lancé avec RUST_LOG incluant kinterface=debug)" >&2
     kill "$KPID" 2>/dev/null
     exit 1
 fi
-
-# Ordre attendu dans la barre : lecture/pause, arrêt, précédent, suivant,
-# barre de progression, temps, curseur de volume, muet, vitesse, plein écran.
-X_PLAY=${ZONES[0]}; X_STOP=${ZONES[1]}; X_PREV=${ZONES[2]}; X_NEXT=${ZONES[3]}
-X_PROG=${ZONES[4]}; X_VOL=${ZONES[6]}; X_MUTE=${ZONES[7]}; X_SPEED=${ZONES[8]}; X_FS=${ZONES[9]}
-BAR_Y=$((Y + WIN_H - 12))
 
 PASS=0; FAIL=0
 
@@ -141,16 +229,29 @@ else
     echo "  ✗ ÉCHEC : un interblocage garanti subsiste (voir le détail ci-dessus)"; FAIL=$((FAIL + 1))
 fi
 
-click() { rafraichir_fenetre || true; DISPLAY=$DISP xdotool mousemove $((X + $1)) $BAR_Y; sleep 0.25; DISPLAY=$DISP xdotool click 1; sleep 0.9; }
-# Clic « réaliste » : appui maintenu 200 ms. egui n'enregistre un curseur que si le
-# bouton est tenu au moins une image ; un clic de 0 ms n'est vu que par les boutons.
-press() { rafraichir_fenetre || true; DISPLAY=$DISP xdotool mousemove $((X + $1)) $BAR_Y; sleep 0.2; DISPLAY=$DISP xdotool mousedown 1; sleep 0.2; DISPLAY=$DISP xdotool mouseup 1; sleep 0.9; }
-# Glissement continu du curseur de progression, de $1 à $2
+# `click <nom>` : clic sur le bouton <nom> de la barre (rectangle relu juste avant).
+click() {
+    cible_bouton "$1" || return 1
+    DISPLAY=$DISP xdotool mousemove "$BX" "$BY"; sleep 0.25; DISPLAY=$DISP xdotool click 1; sleep 0.9
+}
+# Clic « réaliste » sur la piste, à $1 % : appui maintenu 200 ms. egui n'enregistre un
+# curseur que si le bouton est tenu au moins une image ; un clic de 0 ms n'est vu que
+# par les boutons.
+press() {
+    cible_progression "$1" || return 1
+    DISPLAY=$DISP xdotool mousemove "$BX" "$BY"; sleep 0.2
+    DISPLAY=$DISP xdotool mousedown 1; sleep 0.2; DISPLAY=$DISP xdotool mouseup 1; sleep 0.9
+}
+# Glissement continu sur la piste de progression, de $1 % à $2 %
 drag() {
-    DISPLAY=$DISP xdotool mousemove $((X + $1)) $BAR_Y; sleep 0.2
+    cible_progression "$1" || return 1
+    local x0=$BX y0=$BY x_fin
+    cible_progression "$2" || return 1
+    x_fin=$BX
+    DISPLAY=$DISP xdotool mousemove "$x0" "$y0"; sleep 0.2
     DISPLAY=$DISP xdotool mousedown 1; sleep 0.2
-    local pas=$(( ($2 - $1) / 4 ))
-    for i in 1 2 3 4; do DISPLAY=$DISP xdotool mousemove $((X + $1 + pas * i)) $BAR_Y; sleep 0.15; done
+    local pas=$(( (x_fin - x0) / 4 ))
+    for i in 1 2 3 4; do DISPLAY=$DISP xdotool mousemove $((x0 + pas * i)) "$y0"; sleep 0.15; done
     DISPLAY=$DISP xdotool mouseup 1; sleep 0.8
 }
 # `derniere` renvoie la dernière ligne applicative du journal
@@ -177,18 +278,21 @@ verifie() {
         FAIL=$((FAIL + 1))
     fi
 }
-clic_play() { click "$X_PLAY"; }
-clic_stop() { click "$X_STOP"; }
-clic_mute() { click "$X_MUTE"; }
-clic_speed() { click "$X_SPEED"; }
-clic_prog_gauche() { click "$((X_PROG - 40))"; }   # clic bref (bouton)
-press_prog() { press "$1"; }
+clic_play() { click "lecture"; }
+clic_stop() { click "arrêt"; }
+clic_mute() { click "muet"; }
+clic_speed() { click "vitesse"; }
+# Clic bref (comme sur un bouton) sur la piste, vers 30 %
+clic_prog_gauche() {
+    cible_progression 30 || return 1
+    DISPLAY=$DISP xdotool mousemove "$BX" "$BY"; sleep 0.25; DISPLAY=$DISP xdotool click 1; sleep 0.9
+}
 glisse_prog() { drag "$1" "$2"; }
-clic_playlist_suivant() { click "$X_NEXT"; }
-clic_playlist_precedent() { click "$X_PREV"; }
+clic_playlist_suivant() { click "suivant"; }
+clic_playlist_precedent() { click "précédent"; }
 vitesse_plus() { DISPLAY=$DISP xdotool key --clearmodifiers bracketright; sleep 0.6; }
 # Vitesse : on accélère avec « ] », puis on remet 1,00x avec le BOUTON de la barre
-vitesse_par_bouton() { vitesse_plus; click "$X_SPEED"; }
+vitesse_par_bouton() { vitesse_plus; click "vitesse"; }
 
 echo
 echo "=== Boutons de la barre de contrôles ==="
@@ -204,11 +308,11 @@ verifie "Vitesse: 1.00x"            "bouton de vitesse (retour à 1,00x)" vitess
 echo "  · contrôle de la position atteinte :"
 POS_OK=0
 for cible in 25 75; do
-    X_C=$(python3 -c "print(int($X_PROG - 48 + $cible * 0.96))")
     avant=$(wc -l <"$LOG")
-    press "$X_C"
+    press "$cible"
     ligne=$(sed -n "$((avant + 1)),\$p" "$LOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -E "Progression: (clic|seek) à" | tail -1)
-    pourcent=$(printf '%s' "$ligne" | sed -n 's/.*(\([0-9]\+\) %).*/\1/p')
+    # « clic à 25 % → … ms » ou « seek à … ms (25 %) » : le premier « N % » est le bon.
+    pourcent=$(printf '%s' "$ligne" | grep -oE "[0-9]+ %" | head -1 | grep -oE "[0-9]+")
     ok=$(python3 -c "
 import sys
 try:
@@ -223,9 +327,8 @@ except ValueError:
         echo "    ✗ ÉCHEC : clic à ${cible} % → « ${ligne:-aucune ligne} »"; FAIL=$((FAIL + 1))
     fi
 done
-XMILIEU=$((X_PROG - 30))
 avant=$(wc -l <"$LOG")
-glisse_prog "$XMILIEU" "$((XMILIEU + 60))"
+glisse_prog 45 60
 if sed -n "$((avant + 1)),\$p" "$LOG" | grep -qE "Progression: seek à"; then
     echo "    ✔ glissement continu → seek appliqué au relâchement"; PASS=$((PASS + 1))
 else
@@ -385,11 +488,7 @@ echo "=== Répétition A-B ==="
 # début et relance la lecture ; puis on se place vers 30 % du fichier.
 touche "n"; touche "n"
 sleep 1
-eval "$(DISPLAY=$DISP xdotool getwindowgeometry --shell "$WID")"
-BAR_Y=$((Y + HEIGHT - 12))
-X30=$((X_PROG - 48 + 29))
-DISPLAY=$DISP xdotool mousemove $X30 $BAR_Y; sleep 0.2
-DISPLAY=$DISP xdotool mousedown 1; sleep 0.2; DISPLAY=$DISP xdotool mouseup 1; sleep 1.2
+press 30; sleep 0.3
 position_a=$(sed 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -oE "Seek à [0-9]+ ms" | tail -1)
 echo "  position initiale : ${position_a:-inconnue}"
 
@@ -437,7 +536,11 @@ essai_fenetre() {
 import re, sys
 m = re.search(r'\[\[([0-9.]+) ([0-9.]+)\] - \[([0-9.]+) ([0-9.]+)\]\]', sys.argv[1])
 x1, y1, x2, y2 = (float(v) for v in m.groups())
-print(int(x2) - 14, int(y1) + 14)
+# Le ✕ d'egui est centré dans un carré de la hauteur de la barre de titre, à droite,
+# À L'INTÉRIEUR de la marge de fenêtre : centre = (x2 - marge - h/2, y1 + marge + h/2).
+# Thème maison (src/style.rs) : window_margin = 12, interact_size.y = 28 → décalage 26.
+# (Thème d'origine d'egui : marge 6, hauteur 18 → 15 ; d'où l'ancien « 14 ».)
+print(int(x2) - 26, int(y1) + 26)
 " "$ligne")
     DISPLAY=$DISP xdotool mousemove $((X + cx)) $((Y + cy))
     sleep 0.3
@@ -476,26 +579,18 @@ DISPLAY=$DISP xdotool key --clearmodifiers space
 
 echo
 echo "=== Plein écran ==="
-clic_fs() { click "$X_FS"; sleep 1.2; }
-# La fenêtre a pu bouger (plein écran, gestionnaire de fenêtres) : on relit sa
-# géométrie ET on re-détecte les zones de la barre avant de cliquer le bouton.
-DISPLAY=$DISP xdotool getwindowgeometry --shell "$WID" >"$GEOM"
-# shellcheck disable=SC1090
-. "$GEOM"
-WIN_W=$WIDTH; WIN_H=$HEIGHT
-DISPLAY=$DISP ffmpeg -hide_banner -loglevel error -f x11grab -video_size ${WIN_W}x${WIN_H} \
-    -i "$DISP+$X,$Y" -frames:v 1 -y "$SHOT"
-mapfile -t ZONES < <(python3 "$(dirname "$(readlink -f "$0")")/zones-barre.py" "$SHOT" "$WIN_W" "$WIN_H")
-if [ "${#ZONES[@]}" -ge 10 ]; then
-    X_FS=${ZONES[9]}
-fi
-echo "  (bouton plein écran re-détecté à x=$X_FS)"
-BAR_Y=$((Y + WIN_H - 12))
+clic_fs() { click "plein écran"; sleep 1.2; }
+# La fenêtre a pu bouger (plein écran, gestionnaire de fenêtres) : `click` relit sa
+# géométrie et le rectangle du bouton après avoir fait réapparaître la barre.
 AVANT_GEOM=$(DISPLAY=$DISP xdotool getwindowgeometry --shell "$WID" | tr '\n' ' ' | grep -oP 'WIDTH=\d+ HEIGHT=\d+')
+# Repère pris AVANT le clic : la barre et les menus journalisent leur géométrie à chaque
+# image (des milliers de lignes par seconde) ; un « tail -25 » ne voit plus la
+# confirmation, il faut chercher dans toutes les lignes produites depuis le clic.
+REPERE_FS=$(wc -l <"$LOG")
 clic_fs
 GEOM=$(DISPLAY=$DISP xdotool getwindowgeometry --shell "$WID" | tr '\n' ' ')
 echo "  géométrie : $AVANT_GEOM → $(printf '%s' "$GEOM" | grep -oP 'WIDTH=\d+ HEIGHT=\d+')"
-if tail -25 "$LOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -q "Plein écran: true"; then
+if sed -n "$((REPERE_FS + 1)),\$p" "$LOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -q "Plein écran: true"; then
     echo "  ✔ bouton ⛶ → plein écran demandé et appliqué par le gestionnaire de fenêtres"
     PASS=$((PASS + 1))
 else
