@@ -1122,11 +1122,13 @@ fn dessiner_video(app: &mut App, ui: &mut egui::Ui) {
         if ui
             .checkbox(&mut yuv, "Conversion couleur par le GPU (YUV)")
             .on_hover_text(
-                "Sans filtre d'image ni réduction par le processeur, l'image décodée (YUV 8 bits) \
-                 est envoyée telle quelle à la carte graphique, qui la convertit en couleurs : \
-                 2,7 fois moins d'octets par image et plus de conversion sur le processeur. \
-                 Les filtres, les shaders, le HDR et les sources 10 bits gardent la conversion \
-                 par le processeur. Décochez pour toujours convertir par le processeur.",
+                "Sans filtre d'image ni réduction par le processeur, l'image décodée (YUV 8 ou \
+                 10 bits) est envoyée telle quelle à la carte graphique, qui la convertit en \
+                 couleurs : 2,7 fois moins d'octets par image (1,3 en 10 bits) et plus de \
+                 conversion sur le processeur. En 10 bits SDR, la carte applique aussi le \
+                 tramage choisi dans « Tramage 10 → 8 bits ». Les filtres, les shaders, le HDR \
+                 et le débanding GPU gardent la conversion par le processeur. Décochez pour \
+                 toujours convertir par le processeur.",
             )
             .changed()
         {

@@ -19,6 +19,18 @@
 #      chemin YUV et même image qu'avant ;
 #   7. saut en pause (MPRIS) sur une teinte tournante : l'image affichée suit le saut ;
 #   8. capture (touche S) : même fichier, à 2/255 près, que celle du chemin RGBA.
+#  10 bits (étape 2, textures R16/RG16, tramage dans le shader), sur un dégradé 10 bits connu
+#  (Y de 300 à 500 sur 640 px, soit ~58 niveaux 8 bits : une marche tous les 11 px sans tramage) :
+#   9. YUV420P10 (décodage logiciel, FFV1) : chemin YUV 10 bits et tramage du shader quand le
+#      réglage est actif, RGBA (étage libplacebo de tramage + swscale) quand il est coupé ; écart
+#      moyen à l'écran < 2/255 ;
+#  10. P010 (décodage VA-API rapatrié, HEVC Main10) : même chose (ignoré sans VA-API) ;
+#  11. tramage actif/inactif (capture native, sans mise à l'échelle) : « Aucun » → peu de sauts ;
+#      bruit bleu et ordonné → la part de sauts d'un pixel au suivant est plus que triplée, sans
+#      déplacer le niveau moyen (< 0,5) ;
+#  12. bascule en cours de lecture : miroir (filtre CPU) → RGBA et image retournée (le tramage de
+#      libplacebo revient) ; miroir retiré → chemin 10 bits et même image ;
+#  13. capture (touche S) du chemin 10 bits : même taille et écart < 2/255 avec celle du chemin RGBA.
 #
 # Usage : tools/verif-rendu-yuv.sh [écran]      (défaut : :99)
 set -u
@@ -73,11 +85,19 @@ mire m709f bt709 pc
 # Teinte tournante : 12° par seconde.
 $FF -f lavfi -i "color=c=red:s=640x360:r=10:d=80,hue=h=t*12" -c:v libx264 -preset ultrafast -g 10 -y "$BASE/teinte.mp4"
 
-# config <rendu_yuv> <matériel> : configuration d'une séance (fenêtre 1280×720 en 0,0).
+# Dégradé 10 bits : Y = 300 + 200·x/640 (codes 10 bits), chroma neutre. FFV1 (logiciel, sans
+# perte) et HEVC Main10 encodé par VA-API (décodé en P010, quasi sans perte : qp 1).
+$FF -f lavfi -i "color=c=black:s=640x360:r=10:d=40" \
+    -vf "format=yuv420p10le,geq=lum='300+200*X/W':cb=512:cr=512" -c:v ffv1 -level 3 -y "$BASE/deg10.mkv"
+$FF -vaapi_device /dev/dri/renderD128 -i "$BASE/deg10.mkv" -vf "format=p010,hwupload" \
+    -c:v hevc_vaapi -profile:v main10 -rc_mode CQP -qp 1 -g 10 -y "$BASE/deg10-hevc.mkv" 2>/dev/null
+
+# config <rendu_yuv> <matériel> [tramage] : configuration d'une séance (fenêtre 1280×720 en 0,0).
 config() {
-    python3 - "$CONF" "$1" "$2" "$BASE/caps" <<'PY'
+    python3 - "$CONF" "$1" "$2" "$BASE/caps" "${3:-BruitBleu}" <<'PY'
 import json, sys
-json.dump({"video": {"hardware_decoding": sys.argv[3] == "1", "rendu_yuv": sys.argv[2] == "1"},
+json.dump({"video": {"hardware_decoding": sys.argv[3] == "1", "rendu_yuv": sys.argv[2] == "1",
+                     "hdr": {"dither": sys.argv[5]}},
            "audio": {"device": ""}, "subtitles": {"auto_load": False},
            "interface": {"show_osd": False, "screenshots_dir": sys.argv[4], "capture_native": False,
                          "window_pos": [0.0, 0.0], "window_size": [1280.0, 720.0], "window_maximized": False},
@@ -107,6 +127,11 @@ chemin() {
     sed 's/\x1b\[[0-9;]*m//g' "$BASE/$1.log" | grep "Chemin d'affichage" | tail -1 \
         | sed -n 's/.*GPU (YUV).*AV_PIX_FMT_\([A-Z0-9]*\).*/\1/p; s/.*CPU (RGBA).*/RGBA/p' | head -1
 }
+# tramage <journal> : méthode de tramage du shader au dernier chemin 10 bits (vide sinon)
+tramage() {
+    sed 's/\x1b\[[0-9;]*m//g' "$BASE/$1.log" | grep "Chemin d'affichage" | tail -1 \
+        | sed -n 's/.*par le shader : \([A-Za-zéè ]*\).*/\1/p' | sed 's/ *$//'
+}
 nb_chemin() { sed 's/\x1b\[[0-9;]*m//g' "$BASE/$1.log" | grep -c "Chemin d'affichage.*$2"; }
 # ecart <a> <b> [miroir] : écart moyen RVB du centre de la fenêtre (x 320-960, y 180-540)
 ecart() { python3 - "$BASE/$1.png" "$BASE/$2.png" "${3:-}" <<'PY'
@@ -134,7 +159,7 @@ seance() { config "$2" "$3"; lance "$1" "$4"; pause; capture "$4"; fin; }
 echo "=== 0. Convertisseur OpenGL ==="
 seance m709l.mp4 1 0 m709l-yuv
 if sed 's/\x1b\[[0-9;]*m//g' "$BASE/m709l-yuv.log" | grep -q "convertisseur OpenGL prêt"; then
-    ok "convertisseur prêt ($(sed 's/\x1b\[[0-9;]*m//g' "$BASE/m709l-yuv.log" | grep -o 'prêt ([A-Za-z0-9]*)' | head -1))"
+    ok "convertisseur prêt ($(sed 's/\x1b\[[0-9;]*m//g' "$BASE/m709l-yuv.log" | grep -o 'prêt ([^)]*)' | head -1))"
 else
     ko "convertisseur absent : $(sed 's/\x1b\[[0-9;]*m//g' "$BASE/m709l-yuv.log" | grep -i 'rendu yuv' | head -1 | cut -c1-160)"
     echo; echo "=== Bilan : $PASS réussite(s), $FAIL échec(s) ==="; exit 1
@@ -238,6 +263,113 @@ PY
     fi
 else
     ko "capture absente (YUV : $(ls "$BASE/cap-yuv.png" 2>/dev/null), RGBA : $(ls "$BASE/cap-rgba.png" 2>/dev/null))"
+fi
+
+# ---------------------------------------------------------------------------------------------
+# 10 bits (étape 2)
+if sed 's/\x1b\[[0-9;]*m//g' "$BASE/m709l-yuv.log" | grep -q "prêt (.*8 et 10 bits)"; then
+    DIX=1
+else
+    DIX=0
+    info "textures R16 indisponibles dans ce contexte : les contrôles 10 bits vérifient le repli RGBA"
+fi
+# seance10 <clip> <rendu_yuv> <matériel> <tramage> <nom> : comme `seance`, plus la capture native (S)
+seance10() {
+    rm -rf "$BASE/caps"; mkdir -p "$BASE/caps"
+    config "$2" "$3" "$4"; lance "$1" "$5"; pause; capture "$5"
+    xdotool key --window "$ID" s 2>/dev/null; sleep 1.5; fin
+    F=$(find "$BASE/caps" -type f | head -1); [ -n "$F" ] && mv "$F" "$BASE/$5-s.png"
+}
+# sauts <png> : « part de sauts (%) ; niveau moyen » sur le dégradé (lignes 100-260, x 40-600)
+sauts() { python3 - "$BASE/$1" <<'PY'
+import sys
+import numpy as np
+from PIL import Image
+a = np.asarray(Image.open(sys.argv[1]).convert("L"), dtype=float)[100:260, 40:600]
+d = np.abs(np.diff(a, axis=1))
+print("%.1f %.2f" % (float((d > 0).mean() * 100.0), float(a.mean())))
+PY
+}
+
+n=9
+for cas in "deg10.mkv:0:YUV420P10LE:YUV420P10 (logiciel)" "deg10-hevc.mkv:1:P010LE:P010 (VA-API)"; do
+    IFS=: read -r clip hw attendu nom <<<"$cas"
+    echo "=== $n. 10 bits, $nom ==="
+    seance10 "$clip" 1 "$hw" BruitBleu "d$n-yuv"
+    seance10 "$clip" 0 "$hw" BruitBleu "d$n-rgba"
+    cy=$(chemin "d$n-yuv"); cr=$(chemin "d$n-rgba"); t=$(tramage "d$n-yuv"); e=$(ecart "d$n-yuv" "d$n-rgba")
+    echo "    chemins : réglage actif $cy (tramage : ${t:-aucun}), coupé $cr ; écart moyen $e/255"
+    if [ "$DIX" = 0 ]; then
+        if [ "$cy" = RGBA ]; then ok "$nom : repli RGBA sans R16"; else ko "$nom : chemin $cy sans R16"; fi
+    elif [ "$cy" = "$attendu" ] && [ "$t" = "Bruit bleu" ] && [ "$cr" = RGBA ] && sous "$e" 2; then
+        ok "$nom : chemin 10 bits et tramage du shader si actif, RGBA si coupé, même image (écart $e)"
+    elif [ "$hw" = 1 ] && [ "$cy" = YUV420P10LE ]; then
+        info "VA-API indisponible ici (décodage logiciel) — contrôle P010 ignoré"
+    else
+        ko "$nom : chemins $cy / $cr, tramage « $t », écart $e"
+    fi
+    n=$((n+1))
+done
+
+echo "=== 11. Tramage actif / inactif (chemin 10 bits) ==="
+seance10 deg10.mkv 1 0 Aucun t-aucun
+seance10 deg10.mkv 1 0 Ordonne t-ordonne
+set -- $(sauts t-aucun-s.png); pa=$1; ma=$2
+set -- $(sauts d9-yuv-s.png); pb=$1; mb=$2
+set -- $(sauts t-ordonne-s.png); po=$1; mo=$2
+set -- $(sauts d9-rgba-s.png); pr=$1; mr=$2
+echo "    sauts : aucun $pa % (moyenne $ma), bruit bleu $pb % ($mb), ordonné $po % ($mo) ; chemin RGBA (libplacebo, bruit bleu) $pr % ($mr)"
+echo "    tramage journalisé : « $(tramage t-aucun) » / « $(tramage d9-yuv) » / « $(tramage t-ordonne) »"
+if [ "$DIX" = 1 ] && python3 -c "
+import sys
+pa, pb, po, ma, mb, mo = map(float, sys.argv[1:])
+sys.exit(0 if pa > 0 and pb > 3 * pa and po > 3 * pa and abs(mb - ma) < 0.5 and abs(mo - ma) < 0.5 else 1)" \
+    "$pa" "$pb" "$po" "$ma" "$mb" "$mo" && [ "$(tramage t-aucun)" = Aucun ]; then
+    ok "le tramage du shader suit le réglage : marches sans, bruit fin avec (niveau moyen inchangé)"
+elif [ "$DIX" = 0 ]; then
+    info "R16 indisponible : contrôle du tramage du shader ignoré"
+else
+    ko "tramage : aucun $pa %, bleu $pb %, ordonné $po % (moyennes $ma / $mb / $mo)"
+fi
+
+echo "=== 12. Bascule en cours de lecture (10 bits) ==="
+config 1 0 BruitBleu; lance deg10.mkv bascule10
+pause; capture b10-avant
+xdotool key --window "$ID" ctrl+h 2>/dev/null; sleep 0.3; lecture; sleep 1; pause; capture b10-miroir
+c_miroir=$(chemin bascule10)
+xdotool key --window "$ID" ctrl+h 2>/dev/null; sleep 0.3; lecture; sleep 1; pause; capture b10-apres
+c_apres=$(chemin bascule10); fin
+e_m=$(ecart b10-avant b10-miroir miroir); e_a=$(ecart b10-avant b10-apres)
+n10=$(nb_chemin bascule10 "YUV420P10LE")
+echo "    miroir : chemin $c_miroir, écart au miroir de l'original $e_m ; retiré : chemin $c_apres ($n10 passages en 10 bits), écart $e_a"
+if [ "$DIX" = 0 ]; then
+    info "R16 indisponible : bascule 10 bits ignorée"
+elif [ "$c_miroir" = RGBA ] && [ "$n10" -ge 2 ] && [ "$c_apres" = YUV420P10LE ] && sous "$e_m" 3 && sous "$e_a" 2; then
+    ok "le filtre CPU fait repasser en RGBA (tramage libplacebo), son retrait ramène le chemin 10 bits"
+else
+    ko "bascule 10 bits : miroir $c_miroir (écart $e_m), après $c_apres (écart $e_a, $n10 passages)"
+fi
+
+echo "=== 13. Capture de l'image affichée (10 bits) ==="
+if [ -s "$BASE/d9-yuv-s.png" ] && [ -s "$BASE/d9-rgba-s.png" ]; then
+    r=$(python3 - "$BASE/d9-yuv-s.png" "$BASE/d9-rgba-s.png" <<'PY'
+import sys
+import numpy as np
+from PIL import Image
+a = np.asarray(Image.open(sys.argv[1]).convert("RGB"), dtype=float)
+b = np.asarray(Image.open(sys.argv[2]).convert("RGB"), dtype=float)
+print("%dx%d %dx%d %.2f" % (a.shape[1], a.shape[0], b.shape[1], b.shape[0], abs(a - b).mean() if a.shape == b.shape else 999))
+PY
+)
+    set -- $r
+    echo "    capture 10 bits $1, capture RGBA $2, écart moyen $3"
+    if [ "$1" = 640x360 ] && [ "$1" = "$2" ] && sous "$3" 2; then
+        ok "la capture du chemin 10 bits est celle du chemin RGBA (écart $3)"
+    else
+        ko "capture 10 bits : $r"
+    fi
+else
+    ko "capture 10 bits absente"
 fi
 
 echo

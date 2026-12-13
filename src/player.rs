@@ -14,14 +14,42 @@ use std::time::Duration;
 
 use ffmpeg_sys_next::*;
 
-/// Plans YUV 8 bits d'une image, compacts (largeur de ligne = largeur du plan, sans marge), à
-/// convertir en RVB par le GPU (`rendu_yuv.rs`). Voir `docs/ETUDE-RENDU-YUV.md`, étape 1.
+/// Plans YUV d'une image, compacts (largeur de ligne = largeur du plan, sans marge), à convertir
+/// en RVB par le GPU (`rendu_yuv.rs`). Voir `docs/ETUDE-RENDU-YUV.md`, étapes 1 (8 bits) et 2
+/// (10 bits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatYuv {
     /// Plan Y puis plan UV entrelacé (sortie du décodage VA-API rapatrié).
     Nv12,
     /// Plans Y, U, V séparés (décodage logiciel H.264/HEVC 8 bits, etc.).
     Yuv420p,
+    /// Comme `Yuv420p`, échantillons de 16 bits dont les 10 bits **de poids faible** portent la
+    /// valeur (décodage logiciel HEVC/AV1/H.264 10 bits : `yuv420p10le`).
+    Yuv420p10,
+    /// Comme `Nv12`, échantillons de 16 bits dont les 10 bits **de poids fort** portent la valeur
+    /// (décodage VA-API 10 bits rapatrié : `p010le`).
+    P010,
+}
+
+impl FormatYuv {
+    /// Octets par échantillon (1 en 8 bits, 2 en 10 bits, ordre des octets de la machine :
+    /// les formats `le` d'FFmpeg sur x86/ARM petit-boutiste).
+    pub fn octets_echantillon(self) -> usize {
+        match self {
+            FormatYuv::Nv12 | FormatYuv::Yuv420p => 1,
+            FormatYuv::Yuv420p10 | FormatYuv::P010 => 2,
+        }
+    }
+
+    /// Plus de 8 bits : textures `R16`/`RG16`, et tramage dans le shader.
+    pub fn dix_bits(self) -> bool {
+        self.octets_echantillon() == 2
+    }
+
+    /// Chroma entrelacée U,V dans un seul plan (NV12, P010).
+    pub fn semi_planaire(self) -> bool {
+        matches!(self, FormatYuv::Nv12 | FormatYuv::P010)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -33,7 +61,12 @@ pub struct ImageYuv {
     pub coef: i32,
     /// Plage source complète (0–255) ; sinon limitée (16–235/240).
     pub plage_complete: bool,
-    /// Y (largeur × hauteur), puis UV (NV12) ou U puis V (YUV420P), chroma en ⌈l/2⌉ × ⌈h/2⌉.
+    /// Tramage de la réduction à 8 bits, fait par le shader (10 bits seulement ; `Aucun` en
+    /// 8 bits). C'est le réglage `hdr.dither` quand le plan HDR ne faisait que tramer
+    /// (`hdr::Plan::tramage_seul`), `Aucun` sinon (mode « jamais », tramage « aucun »).
+    pub tramage: crate::config::Dither,
+    /// Y (largeur × hauteur), puis UV (NV12, P010) ou U puis V (YUV420P, YUV420P10), chroma en
+    /// ⌈l/2⌉ × ⌈h/2⌉ ; `format.octets_echantillon()` octets par échantillon.
     pub plans: Vec<u8>,
 }
 
@@ -45,9 +78,9 @@ impl ImageYuv {
 
     /// Longueur attendue de `plans` pour ces dimensions.
     pub fn octets_attendus(format: FormatYuv, largeur: u32, hauteur: u32) -> usize {
-        let _ = format; // NV12 (UV entrelacé) et YUV420P (U puis V) ont la même taille
+        // Semi-planaire (UV entrelacé) et planaire (U puis V) ont la même taille.
         let (cl, ch) = (largeur.div_ceil(2) as usize, hauteur.div_ceil(2) as usize);
-        largeur as usize * hauteur as usize + 2 * cl * ch
+        (largeur as usize * hauteur as usize + 2 * cl * ch) * format.octets_echantillon()
     }
 }
 
@@ -385,6 +418,12 @@ struct VideoStream {
     hdr_repli_cpu: bool,
     /// Pourquoi le repli CPU a été refusé (source trop lourde) ; vide sinon.
     hdr_repli_motif: String,
+    /// L'étage HDR ne fait que tramer (`hdr::Plan::tramage_seul`) : le rendu YUV 10 bits peut le
+    /// sauter et tramer dans son shader avec la méthode `tramage_shader`.
+    hdr_tramage_seul: bool,
+    /// Tramage confié au shader pour une source 10 bits : `hdr.dither` si le plan tramait,
+    /// `Aucun` sinon (tramage « aucun », mode « jamais »).
+    tramage_shader: crate::config::Dither,
     /// Cadence annoncée par le flux (i/s) : sert au budget du repli CPU.
     fps_flux: f32,
     /// Avis à afficher une fois à l'écran (changement d'état HDR subi par l'utilisateur).
@@ -743,6 +782,9 @@ pub struct VideoPlayer {
     /// l'interface seulement (réglage `video.rendu_yuv` ET convertisseur OpenGL prêt) : `--bench`,
     /// `--dump-frame` et tout lecteur sans fenêtre restent en RGBA.
     rendu_yuv: bool,
+    /// Le convertisseur accepte aussi les textures `R16`/`RG16` (sources 10 bits, étape 2) ;
+    /// ne sert que si `rendu_yuv` est vrai.
+    rendu_yuv_10: bool,
     fps: f32,
     /// Frames vidéo décodées en attente d'affichage
     pending_video: VecDeque<VideoFrame>,
@@ -939,6 +981,7 @@ impl VideoPlayer {
             total_duration_ms: 0,
             last_frame_dims: (0, 0),
             rendu_yuv: false,
+            rendu_yuv_10: false,
             fps: 30.0,
             pending_video: VecDeque::new(),
             queued_video_packets: VecDeque::new(),
@@ -1009,11 +1052,26 @@ impl VideoPlayer {
     /// image). C'est ce que fait la case à cocher des préférences.
     /// Autorise (ou non) le chemin YUV : les images suivantes sont converties par le GPU quand
     /// elles s'y prêtent (`chemin_yuv`), sinon par le CPU comme avant.
-    pub fn set_rendu_yuv(&mut self, actif: bool) {
-        if self.rendu_yuv != actif {
-            tracing::info!("Conversion couleur par le GPU (rendu YUV) {}", if actif { "autorisée" } else { "coupée" });
+    /// `dix_bits` : le convertisseur sait aussi lire les sources 10 bits (textures `R16`, vérifié
+    /// à l'exécution) ; sinon elles gardent la conversion par le CPU.
+    pub fn set_rendu_yuv(&mut self, actif: bool, dix_bits: bool) {
+        if self.rendu_yuv != actif || (actif && self.rendu_yuv_10 != dix_bits) {
+            tracing::info!(
+                "Conversion couleur par le GPU (rendu YUV) {}",
+                match (actif, dix_bits) {
+                    (false, _) => "coupée",
+                    (true, true) => "autorisée (8 et 10 bits)",
+                    (true, false) => "autorisée (8 bits seulement)",
+                }
+            );
         }
         self.rendu_yuv = actif;
+        self.rendu_yuv_10 = dix_bits;
+    }
+
+    /// Ce que le chemin YUV accepte pour l'image suivante : (8 bits, 10 bits).
+    fn permis_yuv(&self) -> (bool, bool) {
+        (self.rendu_yuv, self.rendu_yuv && self.rendu_yuv_10)
     }
 
     pub fn set_gpu_scaling(&mut self, enabled: bool) {
@@ -1100,6 +1158,8 @@ impl VideoPlayer {
             vs.hdr_etage_cpu = etage_cpu;
             vs.hdr_repli_cpu = false;
             vs.hdr_repli_motif.clear();
+            vs.hdr_tramage_seul = plan.tramage_seul;
+            vs.tramage_shader = if plan.tramage_seul { video.hdr.dither } else { crate::config::Dither::Aucun };
         }
         if !plan.etage.is_empty() {
             tracing::info!("HDR: {} — étage: {}", plan.explication, plan.etage);
@@ -2616,6 +2676,8 @@ impl VideoPlayer {
                         hdr_etage_cpu: String::new(),
                         hdr_repli_cpu: false,
                         hdr_repli_motif: String::new(),
+                        hdr_tramage_seul: false,
+                        tramage_shader: crate::config::Dither::Aucun,
                         fps_flux: fps,
                         hdr_avis: None,
                         time_base: stream.time_base,
@@ -3204,7 +3266,7 @@ impl VideoPlayer {
                         if let Some(data) =
                             scale_frame_to_rgba(
                                 vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
-                                self.rendu_yuv,
+                                self.permis_yuv(),
                             )
                         {
                             self.last_frame_dims = dims;
@@ -3278,7 +3340,7 @@ impl VideoPlayer {
                     if let Some(data) =
                         scale_frame_to_rgba(
                             vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
-                            self.rendu_yuv,
+                            self.permis_yuv(),
                         )
                     {
                         self.last_frame_dims = dims;
@@ -7073,6 +7135,7 @@ unsafe fn chaine_gpu_rapatrier(
     dw: i32,
     dh: i32,
     prefixe: &str,
+    format_sortie: &str,
 ) -> Option<*mut AVFrame> {
     if (*frame).hw_frames_ctx.is_null() || dw < 16 || dh < 16 {
         tracing::debug!(
@@ -7084,8 +7147,9 @@ unsafe fn chaine_gpu_rapatrier(
         return None;
     }
     let signature = format!(
-        "{}|{}x{}|{}x{}|{}|{}/{}",
+        "{}|{}|{}x{}|{}x{}|{}|{}/{}",
         prefixe,
+        format_sortie,
         (*frame).width,
         (*frame).height,
         dw,
@@ -7102,7 +7166,7 @@ unsafe fn chaine_gpu_rapatrier(
     };
     if reconstruire {
         vs.gpu_chain = None; // libère l'ancien graphe (Drop)
-        match construire_chaine_gpu(frame, dw, dh, prefixe, vs.time_base, signature) {
+        match construire_chaine_gpu(frame, dw, dh, prefixe, format_sortie, vs.time_base, signature) {
             Ok(c) => vs.gpu_chain = Some(Box::new(c)),
             Err(raison) => {
                 tracing::debug!("chaîne GPU indisponible : {}", raison);
@@ -7158,6 +7222,7 @@ unsafe fn construire_chaine_gpu(
     dw: i32,
     dh: i32,
     prefixe: &str,
+    format_sortie: &str,
     time_base: AVRational,
     signature: String,
 ) -> Result<GpuChain, String> {
@@ -7166,11 +7231,12 @@ unsafe fn construire_chaine_gpu(
         return Err("allocation du graphe".to_string());
     }
     let Ok(desc) = CString::new(format!(
-        "{}{}scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12",
+        "{}{}scale_vaapi=w={}:h={}:format={f},hwdownload,format={f}",
         prefixe,
         if prefixe.is_empty() { "" } else { "," },
         dw,
-        dh
+        dh,
+        f = format_sortie
     )) else {
         avfilter_graph_free(&mut graph);
         return Err("description refusée".to_string());
@@ -7415,8 +7481,34 @@ unsafe fn scale_frame_to_rgba(
     filters_description: &str,
     gpu_filters: Option<&str>,
     dims_out: &mut (u32, u32),
-    yuv_permis: bool,
+    yuv_permis: (bool, bool),
 ) -> Option<ContenuImage> {
+    let (yuv_8, yuv_10) = yuv_permis;
+    // --- Étape 2 de `docs/ETUDE-RENDU-YUV.md` : tramage 10 → 8 bits confié au shader. Quand la
+    // chaîne se réduit à l'étage HDR et que cet étage ne fait que tramer (SDR 10 bits, ni conversion
+    // tonale ni débanding), il est sauté : les plans 10 bits partent au GPU et le shader trame avec
+    // la même méthode. S'il s'avère plus loin que l'image ne peut pas prendre le chemin YUV (taille,
+    // format), l'étage est rétabli : le tramage n'est jamais perdu.
+    let format_decode: c_int = if (*frame).format == AVPixelFormat::AV_PIX_FMT_VAAPI as c_int {
+        if (*frame).hw_frames_ctx.is_null() {
+            -1
+        } else {
+            (*((*(*frame).hw_frames_ctx).data as *const AVHWFramesContext)).sw_format as c_int
+        }
+    } else {
+        (*frame).format
+    };
+    let tramage_candidat =
+        tramage_par_le_shader(yuv_10, vs.hdr_tramage_seul, &vs.hdr_etage, filters_description, format_decode);
+    let description_origine = filters_description;
+    let mut filters_description: &str = if tramage_candidat { "" } else { filters_description };
+    // Réduction par `scale_vaapi` d'une source P010 qui ira au chemin YUV 10 bits : sortie P010,
+    // sans quoi le pilote ramènerait l'image à 8 bits (NV12) sans tramage.
+    let format_gpu = if yuv_10 && format_decode == AVPixelFormat::AV_PIX_FMT_P010LE as c_int {
+        "p010"
+    } else {
+        "nv12"
+    };
     // Taille de réduction souhaitée, calculée AVANT le rapatriement : c'est elle
     // qui permet de faire la réduction dans le GPU plutôt qu'après la copie.
     let (cible_w, cible_h) = {
@@ -7462,7 +7554,7 @@ unsafe fn scale_frame_to_rgba(
         );
         if vs.echelle_gpu_voulue && (reduction_utile || gpu_filters.is_some()) {
             if let Some(prefixe) = prefixe_gpu {
-                if let Some(software) = chaine_gpu_rapatrier(vs, frame, cible_w, cible_h, prefixe)
+                if let Some(software) = chaine_gpu_rapatrier(vs, frame, cible_w, cible_h, prefixe, format_gpu)
                 {
                     if !vs.echelle_gpu_active {
                         vs.echelle_gpu_active = true;
@@ -7482,12 +7574,13 @@ unsafe fn scale_frame_to_rgba(
                             );
                         }
                         tracing::info!(
-                            "Traitement par le GPU actif : {}x{} → {}x{} ({}scale_vaapi)",
+                            "Traitement par le GPU actif : {}x{} → {}x{} ({}scale_vaapi, sortie {})",
                             (*frame).width,
                             (*frame).height,
                             cible_w,
                             cible_h,
-                            if prefixe.is_empty() { "" } else { "deinterlace_vaapi + " }
+                            if prefixe.is_empty() { "" } else { "deinterlace_vaapi + " },
+                            format_gpu
                         );
                     }
                     transferred = software;
@@ -7529,6 +7622,16 @@ unsafe fn scale_frame_to_rgba(
             (*software).best_effort_timestamp = meilleur_source;
             transferred = software;
             source = software;
+        }
+    }
+
+    // Étage de tramage sauté (ci-dessus) : il n'est confirmé que si l'image prendra bien le chemin
+    // YUV 10 bits, c'est-à-dire 10 bits 4:2:0 et déjà à la taille d'affichage.
+    if tramage_candidat {
+        let (w, h) = ((*source).width, (*source).height);
+        let reduite = target.0 >= 16 && target.1 >= 16 && target.0 < w as u32 && target.1 < h as u32;
+        if reduite || format_10_bits_420((*source).format).is_none() {
+            filters_description = description_origine;
         }
     }
 
@@ -7603,15 +7706,25 @@ unsafe fn scale_frame_to_rgba(
     // CPU, les plans 8 bits partent tels quels et le GPU fait la conversion (même matrice, même
     // plage). Tout autre cas garde la conversion RGBA par swscale ci-dessous.
     let filtres_cpu = !filters_description.is_empty() && !filtres_faits_par_gpu;
-    let choix = chemin_yuv(yuv_permis, src_format, width == dw && height == dh, filtres_cpu);
+    let choix = chemin_yuv(yuv_8, yuv_10, src_format, width == dw && height == dh, filtres_cpu);
     let plans = choix.and_then(|f| copier_plans(source, f, width, height).map(|p| (f, p)));
-    let chemin = if plans.is_some() { 2 } else { 1 };
+    // Tramage du shader : 10 bits seulement (une source 8 bits n'a rien à tramer).
+    let tramage = match &plans {
+        Some((f, _)) if f.dix_bits() => vs.tramage_shader,
+        _ => crate::config::Dither::Aucun,
+    };
+    let chemin: u8 = match &plans {
+        None => 1,
+        Some((f, _)) if !f.dix_bits() => 2,
+        Some(_) => 10 + tramage as u8,
+    };
     if vs.chemin_affichage != chemin {
         vs.chemin_affichage = chemin;
         tracing::info!(
-            "Chemin d'affichage : {} ({}x{}, {:?})",
-            if chemin == 2 { "conversion couleur par le GPU (YUV)" } else { "conversion couleur par le CPU (RGBA)" },
-            width, height, src_format
+            "Chemin d'affichage : {} ({}x{}, {:?}){}",
+            if chemin >= 2 { "conversion couleur par le GPU (YUV)" } else { "conversion couleur par le CPU (RGBA)" },
+            width, height, src_format,
+            if chemin >= 10 { format!(" — tramage 10 → 8 bits par le shader : {}", tramage.libelle()) } else { String::new() }
         );
     }
     if let Some((format, plans)) = plans {
@@ -7631,6 +7744,7 @@ unsafe fn scale_frame_to_rgba(
             hauteur: height as u32,
             coef,
             plage_complete: plage_src == 1,
+            tramage,
             plans,
         }));
     }
@@ -7733,12 +7847,14 @@ unsafe fn scale_frame_to_rgba(
 
 /// Le format YUV à confier au GPU, ou `None` pour la conversion RGBA par swscale.
 ///
-/// Seulement : chemin autorisé (réglage + convertisseur OpenGL prêt), **aucun filtre CPU** (ils
-/// travaillent avant la conversion et peuvent sortir du RVB : `colorlevels`, shaders de pixels,
-/// HDR), **aucun redimensionnement CPU** (la réduction faite par `scale_vaapi` est permise : elle
-/// rend déjà la taille finale), et un format 8 bits 4:2:0 connu (NV12, YUV420P, YUVJ420P). Une source de plus de 8 bits
-/// garde le chemin RGBA (tramage, `arrondi_precis`).
-fn chemin_yuv(permis: bool, format: AVPixelFormat, meme_taille: bool, filtres_cpu: bool) -> Option<FormatYuv> {
+/// Seulement : chemin autorisé (réglage + convertisseur OpenGL prêt ; `permis_10` : il lit aussi
+/// les textures `R16`), **aucun filtre CPU** (ils travaillent avant la conversion et peuvent sortir
+/// du RVB : `colorlevels`, shaders de pixels, HDR), **aucun redimensionnement CPU** (la réduction
+/// faite par `scale_vaapi` est permise : elle rend déjà la taille finale), et un format 4:2:0 connu :
+/// 8 bits (NV12, YUV420P, YUVJ420P) ou 10 bits (P010, YUV420P10). L'étage de tramage d'une source
+/// 10 bits SDR n'est pas un filtre CPU ici : `scale_frame_to_rgba` l'a déjà retiré quand le shader
+/// le remplace.
+fn chemin_yuv(permis: bool, permis_10: bool, format: AVPixelFormat, meme_taille: bool, filtres_cpu: bool) -> Option<FormatYuv> {
     if !permis || !meme_taille || filtres_cpu {
         return None;
     }
@@ -7746,17 +7862,38 @@ fn chemin_yuv(permis: bool, format: AVPixelFormat, meme_taille: bool, filtres_cp
         AVPixelFormat::AV_PIX_FMT_NV12 => Some(FormatYuv::Nv12),
         // YUVJ420P : même disposition, plage complète (`couleur_effective` la donne déjà).
         AVPixelFormat::AV_PIX_FMT_YUV420P | AVPixelFormat::AV_PIX_FMT_YUVJ420P => Some(FormatYuv::Yuv420p),
+        _ if permis_10 => format_10_bits_420(format as c_int),
         _ => None,
     }
 }
 
-/// Recopie les plans d'une image 8 bits 4:2:0 en un tampon compact (lignes sans marge). `None`
-/// si un plan manque ou si une ligne est inversée (`linesize` négatif) : swscale prend alors
-/// le relais.
+/// Vrai si l'étage de tramage peut être sauté au profit du shader : chemin YUV 10 bits permis,
+/// plan HDR de pur tramage (`hdr::Plan::tramage_seul`), chaîne réduite à cet étage (aucun autre
+/// filtre, aucun shader de pixels fusionné) et image décodée en 10 bits 4:2:0 (`format_decode` :
+/// format logiciel, ou format des surfaces VA-API).
+fn tramage_par_le_shader(permis_10: bool, tramage_seul: bool, etage: &str, description: &str, format_decode: c_int) -> bool {
+    permis_10 && tramage_seul && !etage.is_empty() && description == etage && format_10_bits_420(format_decode).is_some()
+}
+
+/// Le format 10 bits 4:2:0 que le chemin YUV sait lire (`yuv420p10le`, `p010le`), ou `None`.
+fn format_10_bits_420(format: c_int) -> Option<FormatYuv> {
+    if format == AVPixelFormat::AV_PIX_FMT_YUV420P10LE as c_int {
+        Some(FormatYuv::Yuv420p10)
+    } else if format == AVPixelFormat::AV_PIX_FMT_P010LE as c_int {
+        Some(FormatYuv::P010)
+    } else {
+        None
+    }
+}
+
+/// Recopie les plans d'une image 4:2:0 (8 ou 10 bits) en un tampon compact (lignes sans marge).
+/// `None` si un plan manque ou si une ligne est inversée (`linesize` négatif) : swscale prend
+/// alors le relais.
 unsafe fn copier_plans(source: *const AVFrame, format: FormatYuv, largeur: i32, hauteur: i32) -> Option<Vec<u8>> {
     if largeur <= 0 || hauteur <= 0 {
         return None;
     }
+    let o = format.octets_echantillon();
     let (l, h) = (largeur as usize, hauteur as usize);
     let (cl, ch) = (l.div_ceil(2), h.div_ceil(2));
     let mut tampon = Vec::with_capacity(ImageYuv::octets_attendus(format, largeur as u32, hauteur as u32));
@@ -7772,10 +7909,11 @@ unsafe fn copier_plans(source: *const AVFrame, format: FormatYuv, largeur: i32, 
         }
         true
     };
-    let ok = copier(&mut tampon, 0, l, h)
-        && match format {
-            FormatYuv::Nv12 => copier(&mut tampon, 1, 2 * cl, ch),
-            FormatYuv::Yuv420p => copier(&mut tampon, 1, cl, ch) && copier(&mut tampon, 2, cl, ch),
+    let ok = copier(&mut tampon, 0, l * o, h)
+        && if format.semi_planaire() {
+            copier(&mut tampon, 1, 2 * cl * o, ch)
+        } else {
+            copier(&mut tampon, 1, cl * o, ch) && copier(&mut tampon, 2, cl * o, ch)
         };
     ok.then_some(tampon)
 }
@@ -8146,19 +8284,66 @@ mod tests_echelle {
     #[test]
     fn chemin_yuv_seulement_sans_filtre_ni_redimensionnement_cpu() {
         use AVPixelFormat::*;
-        assert_eq!(chemin_yuv(true, AV_PIX_FMT_NV12, true, false), Some(FormatYuv::Nv12));
-        assert_eq!(chemin_yuv(true, AV_PIX_FMT_YUV420P, true, false), Some(FormatYuv::Yuv420p));
-        assert_eq!(chemin_yuv(true, AV_PIX_FMT_YUVJ420P, true, false), Some(FormatYuv::Yuv420p));
+        assert_eq!(chemin_yuv(true, false, AV_PIX_FMT_NV12, true, false), Some(FormatYuv::Nv12));
+        assert_eq!(chemin_yuv(true, false, AV_PIX_FMT_YUV420P, true, false), Some(FormatYuv::Yuv420p));
+        assert_eq!(chemin_yuv(true, false, AV_PIX_FMT_YUVJ420P, true, false), Some(FormatYuv::Yuv420p));
         // Réglage coupé ou convertisseur absent.
-        assert_eq!(chemin_yuv(false, AV_PIX_FMT_NV12, true, false), None);
+        assert_eq!(chemin_yuv(false, false, AV_PIX_FMT_NV12, true, false), None);
         // Filtre CPU (réglages d'image, colorlevels, shaders, HDR) : jamais perdu.
-        assert_eq!(chemin_yuv(true, AV_PIX_FMT_NV12, true, true), None);
+        assert_eq!(chemin_yuv(true, false, AV_PIX_FMT_NV12, true, true), None);
         // Réduction par swscale : elle reste sur le CPU.
-        assert_eq!(chemin_yuv(true, AV_PIX_FMT_YUV420P, false, false), None);
-        // Sources de plus de 8 bits, RVB, 4:4:4 : chemin RGBA.
-        for f in [AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE, AV_PIX_FMT_RGBA, AV_PIX_FMT_YUV444P] {
-            assert_eq!(chemin_yuv(true, f, true, false), None, "{f:?}");
+        assert_eq!(chemin_yuv(true, false, AV_PIX_FMT_YUV420P, false, false), None);
+        // RVB, 4:4:4, 4:2:2 10 bits : chemin RGBA, même avec le 10 bits permis.
+        for f in [AV_PIX_FMT_RGBA, AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV420P12LE] {
+            assert_eq!(chemin_yuv(true, true, f, true, false), None, "{f:?}");
         }
+    }
+
+    #[test]
+    fn le_10_bits_ne_prend_le_chemin_yuv_que_si_r16_est_disponible() {
+        use AVPixelFormat::*;
+        assert_eq!(chemin_yuv(true, true, AV_PIX_FMT_YUV420P10LE, true, false), Some(FormatYuv::Yuv420p10));
+        assert_eq!(chemin_yuv(true, true, AV_PIX_FMT_P010LE, true, false), Some(FormatYuv::P010));
+        // Textures R16 indisponibles (contexte GLES sans GL_EXT_texture_norm16) : RGBA.
+        for f in [AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE] {
+            assert_eq!(chemin_yuv(true, false, f, true, false), None, "{f:?}");
+            // Mêmes conditions qu'en 8 bits : filtre CPU, réduction CPU, réglage coupé.
+            assert_eq!(chemin_yuv(true, true, f, true, true), None, "{f:?}");
+            assert_eq!(chemin_yuv(true, true, f, false, false), None, "{f:?}");
+            assert_eq!(chemin_yuv(false, true, f, true, false), None, "{f:?}");
+        }
+        // Le 8 bits ne dépend pas de R16.
+        assert_eq!(chemin_yuv(true, false, AV_PIX_FMT_NV12, true, false), Some(FormatYuv::Nv12));
+    }
+
+    #[test]
+    fn l_etage_de_tramage_ne_se_saute_que_seul_et_en_10_bits() {
+        let etage = "libplacebo=color_trc=bt709:format=yuv420p:tonemapping=clip:dithering=blue";
+        let p10 = AVPixelFormat::AV_PIX_FMT_P010LE as c_int;
+        let y10 = AVPixelFormat::AV_PIX_FMT_YUV420P10LE as c_int;
+        assert!(tramage_par_le_shader(true, true, etage, etage, p10));
+        assert!(tramage_par_le_shader(true, true, etage, etage, y10));
+        // Un autre filtre suit l'étage (réglages d'image) : la chaîne entière reste sur le CPU.
+        assert!(!tramage_par_le_shader(true, true, etage, &format!("{etage},eq=contrast=1.2"), y10));
+        // Shader de pixels fusionné à l'étage : idem.
+        assert!(!tramage_par_le_shader(true, true, etage, &format!("{etage}:custom_shader_path=/x"), y10));
+        // Étage HDR (conversion tonale) ou débanding : `tramage_seul` faux.
+        assert!(!tramage_par_le_shader(true, false, etage, etage, y10));
+        // R16 absent, ou source 8 bits / 4:2:2 10 bits.
+        assert!(!tramage_par_le_shader(false, true, etage, etage, y10));
+        assert!(!tramage_par_le_shader(true, true, etage, etage, AVPixelFormat::AV_PIX_FMT_YUV420P as c_int));
+        assert!(!tramage_par_le_shader(true, true, etage, etage, AVPixelFormat::AV_PIX_FMT_YUV422P10LE as c_int));
+        // Aucun étage (tramage « aucun ») : rien à sauter.
+        assert!(!tramage_par_le_shader(true, true, "", "", y10));
+    }
+
+    #[test]
+    fn la_taille_des_plans_10_bits_double() {
+        assert_eq!(ImageYuv::octets_attendus(FormatYuv::Nv12, 4, 2), 12);
+        assert_eq!(ImageYuv::octets_attendus(FormatYuv::P010, 4, 2), 24);
+        assert_eq!(ImageYuv::octets_attendus(FormatYuv::Yuv420p10, 3, 3), (9 + 2 * 4) * 2);
+        assert!(FormatYuv::P010.semi_planaire() && FormatYuv::P010.dix_bits());
+        assert!(!FormatYuv::Yuv420p10.semi_planaire() && FormatYuv::Yuv420p10.dix_bits());
     }
 
     #[test]

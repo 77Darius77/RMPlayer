@@ -138,6 +138,10 @@ pub struct Plan {
     pub explication: String,
     /// Moteur retenu, pour l'affichage et le diagnostic.
     pub moteur: Moteur,
+    /// L'étage ne fait **que** tramer une source de plus de 8 bits (ni conversion tonale, ni
+    /// débanding), sur le GPU : le rendu YUV 10 bits peut alors le remplacer par le tramage de son
+    /// shader (`rendu_yuv.rs`, `docs/ETUDE-RENDU-YUV.md` étape 2), avec la même méthode.
+    pub tramage_seul: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +358,7 @@ pub fn plan_force(
             etage: String::new(),
             explication: "aucun média ouvert".to_string(),
             moteur: Moteur::Aucun,
+            tramage_seul: false,
         };
     };
 
@@ -369,6 +374,7 @@ pub fn plan_force(
                 info.resume()
             ),
             moteur: Moteur::Aucun,
+            tramage_seul: false,
         };
     }
     // **Le branchement par détection.** En mode automatique, trois situations :
@@ -395,6 +401,7 @@ pub fn plan_force(
                     .unwrap_or("HDR")
             ),
             moteur: Moteur::Aucun,
+            tramage_seul: false,
         };
     }
     let convertir = match hdr.mode {
@@ -418,6 +425,7 @@ pub fn plan_force(
             etage: String::new(),
             explication,
             moteur: Moteur::Aucun,
+            tramage_seul: false,
         };
     }
 
@@ -426,6 +434,7 @@ pub fn plan_force(
             etage: String::new(),
             explication: format!("{} : étage HDR désactivé par {}", info.resume(), VAR_MOTEUR),
             moteur: Moteur::Aucun,
+            tramage_seul: false,
         };
     }
 
@@ -477,6 +486,7 @@ pub fn plan_force(
         etage,
         explication,
         moteur,
+        tramage_seul: moteur == Moteur::Gpu && tramer && !convertir && !debander,
     }
 }
 
@@ -847,6 +857,28 @@ mod tests {
         assert!(p.etage.contains("dithering=blue"));
         assert!(!p.etage.contains("tonemapping=bt.2390"), "aucune conversion tonale");
         assert!(p.etage.contains("tonemapping=clip"), "conversion explicitement désactivée");
+    }
+
+    #[test]
+    fn seul_un_etage_de_pur_tramage_peut_passer_au_shader() {
+        let dix = detecter(1, 1, 10);
+        let pq = detecter(16, 9, 10);
+        let mut r = reglages();
+        r.dither = Dither::Ordonne;
+        assert!(plan(Some(&dix), &r).tramage_seul, "10 bits SDR, tramage seul");
+        // HDR : conversion tonale, l'étage libplacebo reste.
+        assert!(!plan(Some(&pq), &r).tramage_seul);
+        // Débanding demandé : libplacebo reste aussi.
+        r.gpu_deband = true;
+        assert!(!plan(Some(&dix), &r).tramage_seul);
+        r.gpu_deband = false;
+        // Tramage « aucun » : pas d'étage du tout.
+        r.dither = Dither::Aucun;
+        let p = plan(Some(&dix), &r);
+        assert!(!p.tramage_seul && p.etage.is_empty());
+        // Moteur CPU forcé : son étage ne trame pas, rien à remplacer.
+        r.dither = Dither::BruitBleu;
+        assert!(!plan_force(Some(&dix), &r, &Contexte::default(), Some("cpu")).tramage_seul);
     }
 
     #[test]

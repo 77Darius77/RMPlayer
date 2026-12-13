@@ -142,6 +142,7 @@ mod tests {
     fn yuv(l: u32, h: u32) -> ImageYuv {
         let format = crate::player::FormatYuv::Nv12;
         ImageYuv { format, largeur: l, hauteur: h, coef: 1, plage_complete: false,
+                   tramage: crate::config::Dither::Aucun,
                    plans: vec![128; ImageYuv::octets_attendus(format, l, h)] }
     }
 

@@ -1179,7 +1179,8 @@ impl App {
     /// Applique le réglage `video.rendu_yuv` au lecteur (seulement si le convertisseur est prêt).
     pub fn appliquer_rendu_yuv(&mut self) {
         let actif = self.config.video.rendu_yuv && self.convertisseur.is_some();
-        self.player.set_rendu_yuv(actif);
+        let dix_bits = self.convertisseur.as_ref().is_some_and(|c| c.dix_bits);
+        self.player.set_rendu_yuv(actif, dix_bits);
     }
 
     /// Texture egui de l'image courante : RGBA téléversée par egui, ou YUV converti par le GPU dans

@@ -150,8 +150,59 @@ le HDR reste bloqué par winit, pas par l'affichage.
      interface 1,51 → 1,16 s. Octets envoyés au GPU par image : 1080p 8,3 → **3,1 Mo**, 3772×2122
      32,0 → **12,0 Mo**. En décodage logiciel, le gain est faible (1080p : 2,40 → 2,19 s, le décodage
      domine) et la 4K logicielle affichée plus petite que la source reste en RGBA (réduction CPU).
-2. **10 bits (P010 / YUV420P10) en `R16`** avec tramage dans le shader, lorsqu'aucun étage HDR ne
-   tourne. Banc : dégradé 10 bits, comptage des marches.
+2. **10 bits (P010 / YUV420P10) en `R16` avec tramage dans le shader — FAIT (2026-12-13).**
+   - **Conception** : `FormatYuv` gagne `Yuv420p10` (10 bits de poids faible) et `P010` (poids
+     fort), plans en mots de 16 bits ; `ImageYuv.tramage` porte la méthode. Le plan HDR dit s'il ne
+     fait **que** tramer (`hdr::Plan::tramage_seul` : SDR 10 bits, moteur GPU, ni conversion tonale
+     ni débanding) ; si la chaîne se réduit à cet étage, `scale_frame_to_rgba` le saute
+     (`tramage_par_le_shader`) et le rétablit si l'image ne peut finalement pas prendre le chemin
+     YUV (réduction CPU, format inattendu) : le tramage n'est jamais perdu. La réduction
+     `scale_vaapi` d'une source P010 sort alors en `p010` (et non `nv12`, qui aurait ramené le
+     pilote à 8 bits sans tramage). HDR PQ/HLG, débanding GPU, shaders et filtres gardent l'ancien
+     chemin. Le réglage existant « Tramage 10 → 8 bits » (`hdr.dither`) est respecté tel quel :
+     bruit bleu (motif 64×64 « void-and-cluster », calculé à la création dans un fil à part),
+     ordonné (Bayer 16×16), blanc (64×64), aucun ; mode « jamais » = aucun tramage. Dans le shader :
+     `rvb += (seuil − 0,5)/255` avant l'écriture en RGBA8, soit `floor(x·255 + seuil)`. Aucun
+     nouveau réglage.
+   - **Disponibilité de `R16`** : au cœur d'OpenGL 3.0, extension `GL_EXT_texture_norm16` en
+     GLES 3.x (`r16_permis`), puis conversion d'essai de deux pixels 10 bits (YUV420P10 et P010)
+     relue et comparée à la référence (±2) : sans cela le lecteur reçoit `dix_bits = false` et les
+     sources 10 bits restent en RGBA, sans planter. Sous Xvfb (llvmpipe, OpenGL 4.5) : disponible.
+   - **Normalisation** : échantillon × `echelle` = valeur / (255·2^(bits−8)), si bien que 64/940
+     (10 bits limitée) tombent sur 16/235 comme dans swscale ; plage complète : blanc = 1023.
+   - **Banc `verif-rendu-yuv`** 14/14 (sections 9 à 13 nouvelles), dégradé 10 bits Y 300→500 :
+     YUV420P10 (FFV1, logiciel) et P010 (HEVC Main10, VA-API) : chemin 10 bits + bruit bleu du
+     shader si actif, RGBA si coupé, écart moyen à l'écran **1,82/255** ; part de sauts du dégradé :
+     aucun **9,1 %**, bruit bleu **41,7 %**, ordonné **50,1 %** (chemin RGBA libplacebo : 54,5 %),
+     niveau moyen inchangé (97,63) ; bascule par le miroir (RGBA puis retour au 10 bits, écart 0,00) ;
+     capture identique au chemin RGBA (1,90/255).
+   - **Écart trouvé en chemin (non corrigé, antérieur)** : sur ce dégradé, le chemin RGBA du
+     lecteur donne une luminance moyenne de **96,0** (avec ou sans libplacebo), le shader **97,63**,
+     et `ffmpeg -vf scale=in_range=tv:out_range=pc…` comme `zscale` donnent **97,63** : c'est la
+     conversion swscale 10 bits du lecteur qui est basse d'~1,6 niveau, pas le shader. C'est
+     l'essentiel de l'écart de 1,82/255. À examiner à part (touche `couleur_effective` /
+     `sws_setColorspaceDetails` et les bancs qui mesurent le chemin RGBA).
+   - **Mesure** (`/media/blaise/LINUX_DATA/tmp/yuv10/mesure.sh` : lecture sous Xvfb, fenêtre
+     3840×2160, temps CPU sur 15 s, moyenne de 2 passes, contre `cb5944a`, réglages par défaut donc
+     bruit bleu) :
+
+     | Clip HEVC Main10 | fil de décodage | fil d'interface | octets/image |
+     |---|---|---|---|
+     | 1080p VA-API (P010) | 5,53 → **1,39 s** (−75 %) | 0,97 → 1,08 s | 8,3 → **6,2 Mo** |
+     | 4K VA-API (P010) | 13,05 → **6,79 s** (−48 %) | 0,64 → 1,45 s | 33,2 → **24,9 Mo** |
+     | 1080p logiciel (YUV420P10) | 7,98 → **4,44 s** (−44 %) | 0,94 → 1,07 s | 8,3 → **6,2 Mo** |
+
+     Avant, la 4K saturait presque le fil de décodage (13 s sur 15 : rapatriement P010, étage
+     libplacebo, swscale) ; après, plus d'images atteignent l'interface, d'où son temps en hausse.
+     Le temps total du processus n'est pas représentatif sous Xvfb : OpenGL y est logiciel
+     (llvmpipe, ~180 s de CPU sur 15 s dans les deux cas), la conversion du shader y est donc
+     faite par le CPU ; sur le bureau réel elle revient au GPU.
+   - **Bancs** : `verif-capture` 9/9, `verif-filtres` 20/20, `verif-saut-pause` 5/5,
+     `verif-fenetre` 9/9, `verif-hdr` 36/36 dont §7 inchangé (`--dump-frame`, donc chemin RGBA :
+     9,8 % → 35,5 % de sauts, rapport 3,6 comme avant), `audit-menus` 31/31 ; 245 tests unitaires.
+     Aucun seuil touché. Piège rencontré : lancés depuis une session Wayland, les bancs ouvrent la
+     fenêtre sur le bureau réel et capturent un Xvfb noir ; les lancer avec
+     `env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11` (et un `python3` qui a numpy/PIL).
 3. **dmabuf → EGLImage** sous Wayland quand aucun filtre CPU n'est actif, repli automatique sinon.
    Banc : drapeau dans le journal + mesure CPU/images par seconde en 4K (sur le bureau réel, car
    Xvfb n'a pas l'extension).
