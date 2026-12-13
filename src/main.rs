@@ -25,6 +25,7 @@ mod positions;
 mod raccourcis;
 mod x11;
 mod renderer;
+mod rendu_dmabuf;
 mod rendu_yuv;
 mod subtitles;
 mod audio;

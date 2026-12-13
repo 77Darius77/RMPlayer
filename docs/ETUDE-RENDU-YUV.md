@@ -203,9 +203,98 @@ le HDR reste bloqué par winit, pas par l'affichage.
      Aucun seuil touché. Piège rencontré : lancés depuis une session Wayland, les bancs ouvrent la
      fenêtre sur le bureau réel et capturent un Xvfb noir ; les lancer avec
      `env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11` (et un `python3` qui a numpy/PIL).
-3. **dmabuf → EGLImage** sous Wayland quand aucun filtre CPU n'est actif, repli automatique sinon.
-   Banc : drapeau dans le journal + mesure CPU/images par seconde en 4K (sur le bureau réel, car
-   Xvfb n'a pas l'extension).
+3. **dmabuf → EGLImage, sans aucune copie par le processeur — FAIT (2026-12-13)**, derrière le
+   réglage `video.affichage_dmabuf` (**défaut : non**, case « Affichage sans copie (dmabuf,
+   expérimental) » des préférences vidéo, effective au média suivant).
+   - **Sonde de faisabilité.** eframe 0.33 crée son contexte par glutin avec
+     `ApiPreference::FallbackEgl` (`eframe-0.33.3/src/native/glow_integration.rs:968`) :
+     `glutin-winit` le traduit en **EGL seul sous Wayland** et en `GlxThenEgl` sous X11, donc **GLX
+     sous Xvfb**. egui_glow n'expose pas l'`EGLDisplay`, mais le contexte est courant pendant
+     `update()` : `eglGetCurrentDisplay()` (libEGL ouverte par `libloading`, la même que celle de
+     glutin) le donne sous Wayland et rend `EGL_NO_DISPLAY` sous GLX. Machine de mesure (Radeon
+     RX 6700 XT, Mesa 25.3.6, radeonsi) : `eglinfo` liste `EGL_EXT_image_dma_buf_import`,
+     `_modifiers` et `GL_OES_EGL_image` sur les plateformes Wayland, X11 et sans surface ; la sonde
+     du lecteur, lancée dans un KWin Wayland virtuel, journalise « EGL 1.5 Mesa Project,
+     EGL_EXT_image_dma_buf_import oui, _modifiers oui, GL_OES_EGL_image oui → import disponible »,
+     et sous Xvfb « contexte non EGL (GLX) → indisponible ». FFmpeg 7.1 : le décodeur rend des
+     images `AV_PIX_FMT_VAAPI` avec un `hw_frames_ctx` (surfaces NV12 en 8 bits, P010 en 10 bits) ;
+     `av_hwframe_map(… AV_PIX_FMT_DRM_PRIME, READ)` les exporte par `vaExportSurfaceHandle` en
+     **couches séparées** (`R8` + `GR88`, ou `R16` + `GR1616`), après `vaSyncSurface`.
+   - **Conception.** `ContenuImage::Dmabuf(ImageDmabuf)` : paramètres de couleur d'une
+     `ImageYuv` et un `CadreDrm` (l'`AVFrame` DRM, qui référence la surface : tant qu'il vit, le
+     décodeur ne la réutilise pas ; le libérer ferme les fd). `VideoFrame::octets()` vaut 0 pour
+     ces images : la file reste bornée par `IMAGES_PRETES_MAX`. Choix par image dans
+     `scale_frame_to_rgba` (`player.rs`) : réglage ET importeur prêt, surface NV12 (ou P010 si le
+     10 bits est permis), **aucun filtre CPU, aucune réduction** — sinon rapatriement comme avant.
+     Au plus 3 images dmabuf en file (`permis_dmabuf` : pendant l'alimentation du son la file peut
+     monter à 24 images, les suivantes sont rapatriées), et la réserve VA-API, de taille fixe, est
+     agrandie de `SURFACES_DMABUF` = 6 (`extra_hw_frames`) à l'ouverture du décodeur.
+     `src/rendu_dmabuf.rs` importe chaque plan en `EGLImage` (modificateur transmis s'il est
+     explicite), l'attache à une texture (`glEGLImageTargetTexture2DOES`) et **le shader YUV
+     existant** convertit (même matrice, plage, tramage). Après le dessin, `glFenceSync` ; l'image
+     précédente et ses `EGLImage` ne sont libérées qu'à l'import suivant, barrière franchie
+     (`glClientWaitSync`, 100 ms au plus) : une surface n'est jamais rendue au décodeur pendant que
+     le GPU la lit.
+   - **Repli, jamais d'image noire.** La sonde est faite une fois, journalisée. La **première
+     image de chaque format et taille** arrive avec sa copie rapatriée : l'interface convertit les
+     deux et compare ; écart moyen ≥ 2/255 ou plus de 0,1 % de pixels à plus de 8 niveaux → refus,
+     la copie est affichée et l'affichage dmabuf est coupé pour la session. Tout échec
+     (`av_hwframe_map`, descripteur inattendu, `eglCreateImageKHR`, erreur GL) est journalisé une
+     fois et ramène au rapatriement ; une image dmabuf qui ne peut pas être montrée laisse l'image
+     précédente à l'écran. `--dump-frame`, `--bench`, vignettes et bandes noires restent en RGBA ; la
+     capture « image affichée » relit la texture convertie, comme à l'étape 1.
+   - **Banc `verif-dmabuf`** 10/10. Il lance un **KWin Wayland virtuel** (`kwin_wayland --virtual`,
+     bus D-Bus privé, aucun écran) : vrai client Wayland/EGL sur la carte, sans fenêtre sur le
+     bureau. Faute d'outil d'envoi de touches sous Wayland, les actions passent par
+     `RMPLAYER_BANC_SCENARIO="ms:action,…"` (identifiants des raccourcis) ; les pannes sont simulées
+     par `RMPLAYER_BANC_DMABUF=refus-import|image-fausse`. Contrôles : sous Xvfb, sonde « non EGL » et
+     rapatriement ; sous Wayland, première image vérifiée (**écart 0,000/255** avec la copie) ;
+     capture affichée dmabuf contre réglage coupé **0,000/255** en NV12 et en P010 (tramage bruit
+     bleu identique) ; bascule par le miroir (RGBA, image retournée, puis retour au dmabuf, écart 0) ;
+     saut en pause (l'image suit, toujours en dmabuf) ; fenêtre réduite (réduction `scale_vaapi` et
+     rapatriement) ↔ plein écran (dmabuf, capture identique à la référence) ; refus d'import simulé
+     en cours de lecture (un seul message, retour au rapatriement, image intacte, sortie propre) ;
+     image fausse à la vérification (refus, la copie est affichée) ; 20 s de 1080p : ~530 images
+     importées, aucune barrière dépassée ni erreur de surface. Hors banc, mire 1080p et 4K (NV12) et
+     1080p P010 : captures **identiques au bit près** (écart maximal 0).
+   - **Mesure** (`/media/blaise/LINUX_DATA/tmp/dmabuf/mesure.sh` : KWin virtuel, lecture plein
+     écran sans réduction, temps CPU par fil sur 15 s, 2 passes ; contre le rendu YUV de l'étape 2,
+     même binaire, réglage coupé) :
+
+     | Clip (VA-API) | fil de décodage | fil d'interface | processus | octets copiés/image |
+     |---|---|---|---|---|
+     | H.264 1080p (NV12) | 0,43 → **0,05 s** | 0,18 → 0,11 s | 0,68 → **0,19 s** | 3,1 + 3,1 Mo → **0** |
+     | H.264 4K (NV12) | 3,35 → **0,10 s** | 0,46 → 0,10 s | 3,88 → **0,24 s** | 12,4 + 12,4 Mo → **0** |
+     | HEVC Main10 4K (P010) | 9,48 → **0,11 s** | 0,93 → 0,10 s | 10,47 → **0,23 s** | 24,9 + 24,9 Mo → **0** |
+
+     « Octets copiés » : rapatriement (VRAM → mémoire) puis téléversement (mémoire → texture) ;
+     en dmabuf, seule la première image de chaque format et taille est rapatriée (vérification).
+     Cadence tenue : 311 images importées en 13 s de 4K à 24 i/s (NV12 comme P010), 528 en 22 s
+     de 1080p. Ici le rendu OpenGL est fait par la vraie carte (radeonsi), donc le temps du
+     processus est représentatif, contrairement aux mesures sous Xvfb (llvmpipe) des étapes 1 et 2.
+     Le rapatriement d'une surface 4K P010 (lecture de mémoire vidéo non cachée) coûtait à lui seul
+     ~60 % d'un cœur.
+   - **Essai sur le bureau réel** (un seul, bref, fenêtre 640×360 fermée par `timeout`) : sonde
+     « import disponible » et première image vérifiée sur l'`EGLDisplay` de la vraie session
+     (**écart 0,000/255** avec la copie, même relecture que la capture « image affichée ») ; mais la
+     session était verrouillée (`LockedHint=yes`), le compositeur n'envoyait plus de rappels
+     d'image, la lecture s'est figée après les premières images (chemin dmabuf **et** rapatriement :
+     propre à l'écran verrouillé) et aucune capture n'a été prise. Une seule image vérifiée et rien
+     de présenté à l'écran : **le réglage reste à non**.
+
+   - **Bancs existants** (réglage par défaut, Xvfb, `env -u WAYLAND_DISPLAY`) : `verif-rendu-yuv`
+     14/14, `verif-capture` 9/9, `verif-filtres` 20/20, `verif-saut-pause` 5/5, `audit-menus` 31/31,
+     251 tests unitaires. `verif-fenetre` 7/9 et `verif-hdr` 33/36 : **mêmes échecs avec le binaire
+     de `df0d452`** dans le même environnement (session verrouillée : EDID illisible ; fenêtre Xvfb
+     placée hors écran), donc sans rapport avec ce changement. Piège rencontré : le `ffmpeg` de
+     linuxbrew, premier dans le `PATH`, ne connaît pas `-vaapi_device` ; `verif-rendu-yuv` §10 ne
+     fabrique alors pas son clip P010 (passé avec `/usr/bin` en tête du `PATH`). Aucun seuil touché.
+   - **Ce qui reste à faire.** (a) **Banc sur le vrai bureau** avant de passer le réglage à oui :
+     le KWin virtuel prouve l'import, la synchronisation et l'image (captures identiques), mais pas
+     la présentation par le compositeur réel. (b) La réduction `scale_vaapi` (fenêtre plus petite
+     que la vidéo) rapatrie encore : sa sortie est une surface VA-API, exportable de la même façon
+     (gain attendu surtout en 4K affichée en fenêtre). (c) Activer le réglage en cours de lecture
+     ne prend effet qu'au média suivant (réserve de surfaces fixée à l'ouverture).
 
 Chaque étape garde l'ancien chemin derrière un réglage (`video.rendu_yuv`), pour comparer et
 revenir en arrière.

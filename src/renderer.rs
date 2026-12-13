@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use egui::ColorImage;
 
-use crate::player::{ContenuImage, ImageYuv};
+use crate::player::{ContenuImage, ImageDmabuf, ImageYuv};
 
 /// État du rendu vidéo
 pub struct VideoRenderer {
@@ -26,6 +26,9 @@ pub struct VideoRenderer {
     image: Option<Arc<ColorImage>>,
     /// Ou dernière image YUV reçue (exclusif avec `image`).
     yuv: Option<Arc<ImageYuv>>,
+    /// Ou surface VA-API importée sans copie (étape 3, `rendu_dmabuf.rs`). La garder ici réserve
+    /// la surface : le décodeur ne la réutilise qu'une fois l'image remplacée (et lue par le GPU).
+    dmabuf: Option<Arc<ImageDmabuf>>,
     /// Nombre d'images reçues depuis le lancement (y compris les effacements).
     generation: u64,
 }
@@ -34,7 +37,7 @@ impl VideoRenderer {
     /// Créer un nouveau renderer
     pub fn new() -> Self {
         tracing::info!("Rendu vidéo initialisé (mode egui, sans recopie)");
-        Self { image: None, yuv: None, generation: 0 }
+        Self { image: None, yuv: None, dmabuf: None, generation: 0 }
     }
 
     /// Remplace l'image courante. Un tampon vide, ou dont la taille ne correspond pas aux
@@ -43,6 +46,7 @@ impl VideoRenderer {
         let attendu = (width as usize) * (height as usize);
         self.image = None;
         self.yuv = None;
+        self.dmabuf = None;
         match contenu {
             ContenuImage::Rgba(pixels) => {
                 if attendu > 0 && pixels.len() == attendu {
@@ -56,6 +60,11 @@ impl VideoRenderer {
                     && y.plans.len() == ImageYuv::octets_attendus(y.format, width, height)
                 {
                     self.yuv = Some(Arc::new(y));
+                }
+            }
+            ContenuImage::Dmabuf(d) => {
+                if attendu > 0 && d.largeur == width && d.hauteur == height {
+                    self.dmabuf = Some(Arc::new(d));
                 }
             }
         }
@@ -77,10 +86,15 @@ impl VideoRenderer {
         self.yuv.clone()
     }
 
-    /// Une image (RGBA ou YUV) est-elle à afficher ?
+    /// L'image courante si elle est restée dans le GPU (dmabuf).
+    pub fn dmabuf(&self) -> Option<Arc<ImageDmabuf>> {
+        self.dmabuf.clone()
+    }
+
+    /// Une image (RGBA, YUV ou dmabuf) est-elle à afficher ?
     #[cfg(test)]
     pub fn a_une_image(&self) -> bool {
-        self.image.is_some() || self.yuv.is_some()
+        self.image.is_some() || self.yuv.is_some() || self.dmabuf.is_some()
     }
 
     /// Change à chaque `update_frame` : sert à ne téléverser la texture que si l'image a changé.
@@ -90,10 +104,11 @@ impl VideoRenderer {
 
     /// Obtenir les dimensions de la frame (0,0 sans image)
     pub fn get_dimensions(&self) -> (u32, u32) {
-        match (&self.image, &self.yuv) {
-            (Some(i), _) => (i.size[0] as u32, i.size[1] as u32),
-            (None, Some(y)) => (y.largeur, y.hauteur),
-            (None, None) => (0, 0),
+        match (&self.image, &self.yuv, &self.dmabuf) {
+            (Some(i), _, _) => (i.size[0] as u32, i.size[1] as u32),
+            (None, Some(y), _) => (y.largeur, y.hauteur),
+            (None, None, Some(d)) => (d.largeur, d.hauteur),
+            (None, None, None) => (0, 0),
         }
     }
 }

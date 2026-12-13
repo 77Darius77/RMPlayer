@@ -228,6 +228,15 @@ pub struct VideoSettings {
     /// RGBA par le CPU comme avant. Voir `docs/ETUDE-RENDU-YUV.md`.
     #[serde(default = "default_vrai")]
     pub rendu_yuv: bool,
+    /// Affichage **sans aucune copie par le processeur** (étape 3 de `docs/ETUDE-RENDU-YUV.md`) :
+    /// en décodage VA-API, sans filtre CPU ni réduction, la surface décodée est exportée en dmabuf
+    /// et importée telle quelle dans une texture OpenGL (EGLImage). Ne fonctionne que sous un
+    /// contexte EGL (Wayland) offrant `EGL_EXT_image_dma_buf_import` ; sinon, ou si l'import
+    /// échoue, ou si la première image importée diffère de la copie, retour automatique au rendu
+    /// YUV avec rapatriement. Désactivé par défaut tant que le banc sur le bureau réel n'a pas
+    /// prouvé l'image. Pris en compte au prochain chargement d'un média.
+    #[serde(default)]
+    pub affichage_dmabuf: bool,
     /// Méthode de réduction/agrandissement côté CPU
     #[serde(default = "default_scaling_method", deserialize_with = "tolerant_scaling")]
     pub scaling_method: ScalingMethod,
@@ -1712,6 +1721,7 @@ impl Default for VideoSettings {
             hardware_decoding: true,
             gpu_scaling: true,
             rendu_yuv: true,
+            affichage_dmabuf: false,
             scaling_method: ScalingMethod::Lanczos,
             deband: false,
             denoise: 0,

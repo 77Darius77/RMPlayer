@@ -1136,6 +1136,22 @@ fn dessiner_video(app: &mut App, ui: &mut egui::Ui) {
             app.appliquer_rendu_yuv();
             let _ = app.config.save();
         }
+        let mut dmabuf = app.config.video.affichage_dmabuf;
+        if ui
+            .add_enabled(yuv, egui::Checkbox::new(&mut dmabuf, "Affichage sans copie (dmabuf, expérimental)"))
+            .on_hover_text(
+                "En décodage matériel (VA-API), sans filtre ni réduction par le processeur, \
+                 l'image décodée reste dans la carte graphique : elle est affichée directement, \
+                 sans être recopiée en mémoire. Nécessite une session Wayland (EGL) ; sinon, ou \
+                 si la carte refuse, retour automatique à la conversion par le GPU avec copie. \
+                 Pris en compte au prochain média.",
+            )
+            .changed()
+        {
+            app.config.video.affichage_dmabuf = dmabuf;
+            app.appliquer_rendu_yuv();
+            let _ = app.config.save();
+        }
         let mut scaling = app.config.video.scaling_method.clone();
         ligne(ui, "grille_echelle", "Méthode", |ui| {
             egui::ComboBox::from_id_salt("choix_echelle")
@@ -3459,6 +3475,7 @@ fn video_modifiee(app: &App) -> bool {
     a.hardware_decoding != d.hardware_decoding
         || a.gpu_scaling != d.gpu_scaling
         || a.rendu_yuv != d.rendu_yuv
+        || a.affichage_dmabuf != d.affichage_dmabuf
         || a.scaling_method != d.scaling_method
         || a.sharpen != d.sharpen
         || a.rotate != d.rotate

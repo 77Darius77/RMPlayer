@@ -126,6 +126,15 @@ pub struct App {
     gl: Option<std::sync::Arc<eframe::glow::Context>>,
     /// Conversion YUV → RVB par le GPU (`rendu_yuv.rs`) ; `None` si indisponible ou refusée.
     convertisseur: Option<crate::rendu_yuv::ConvertisseurYuv>,
+    /// Format et taille d'image dmabuf dont la première image a été vérifiée (import identique à
+    /// la copie rapatriée) : seules celles-là sont affichées sans copie.
+    dmabuf_valide: Option<(crate::player::FormatYuv, u32, u32)>,
+    /// Scénario d'un banc qui tourne sous Wayland, sans outil d'envoi de touches
+    /// (`verif-dmabuf.sh`) : `RMPLAYER_BANC_SCENARIO="3000:image.capture,4000:image.miroir_h"`,
+    /// des actions de raccourci (`Action::id`) déclenchées à tant de millisecondes du lancement,
+    /// comme si leur touche avait été pressée. Rangé du plus tardif au plus proche.
+    scenario_banc: Vec<(u64, Action)>,
+    debut: std::time::Instant,
     /// Table des raccourcis effective (défauts + personnalisation).
     pub(crate) raccourcis: TableauRaccourcis,
     /// Piste de sous-titres choisie à la main, par média (si `subtitles.remember_track`).
@@ -902,6 +911,9 @@ impl App {
             video_texture_generation: 0,
             gl: None,
             convertisseur: None,
+            dmabuf_valide: None,
+            scenario_banc: scenario_banc(&std::env::var("RMPLAYER_BANC_SCENARIO").unwrap_or_default()),
+            debut: std::time::Instant::now(),
             raccourcis,
             pistes_choisies: crate::pistes::PistesChoisies::load(),
             signets: crate::signets::Signets::load(),
@@ -1181,6 +1193,91 @@ impl App {
         let actif = self.config.video.rendu_yuv && self.convertisseur.is_some();
         let dix_bits = self.convertisseur.as_ref().is_some_and(|c| c.dix_bits);
         self.player.set_rendu_yuv(actif, dix_bits);
+        // Affichage dmabuf : la sonde EGL n'a lieu qu'une fois, et seulement si le réglage est
+        // actif (contexte courant : appelé depuis la création ou depuis `update()`).
+        let mut dmabuf = false;
+        if actif && self.config.video.affichage_dmabuf {
+            if let Some(conv) = self.convertisseur.as_mut() {
+                conv.brancher_dmabuf();
+                dmabuf = conv.dmabuf.is_some();
+            }
+        }
+        self.player.set_affichage_dmabuf(dmabuf);
+    }
+
+    /// Coupe l'affichage dmabuf pour le reste de la session (import refusé ou image différente de
+    /// la copie) : le lecteur repasse au rapatriement dès l'image suivante.
+    fn refuser_dmabuf(&mut self, motif: &str) {
+        // Journalisé une fois : les images dmabuf encore en file arrivent ensuite sans importeur.
+        if self.convertisseur.as_mut().and_then(|c| c.dmabuf.take()).is_some() {
+            tracing::warn!("Affichage dmabuf refusé ({motif}) — retour au rendu avec rapatriement");
+        }
+        self.dmabuf_valide = None;
+        self.appliquer_rendu_yuv();
+    }
+
+    /// Convertit une image dmabuf dans la texture de sortie. Vrai si la texture contient une image
+    /// à afficher (l'image importée, ou sa copie de vérification) ; faux si l'image n'a pas pu être
+    /// montrée (l'image précédente reste alors affichée : jamais d'image noire).
+    ///
+    /// La première image d'un format et d'une taille arrive avec sa copie rapatriée : les deux sont
+    /// converties par le même shader et comparées. Un écart moyen de 2/255 ou plus (pilote qui lit
+    /// mal la disposition mémoire, image noire) coupe l'affichage dmabuf.
+    fn convertir_dmabuf(&mut self, img: &std::sync::Arc<crate::player::ImageDmabuf>) -> bool {
+        let signature = (img.format, img.largeur, img.hauteur);
+        let Some(conv) = self.convertisseur.as_mut() else { return false };
+        if let Some(verif) = &img.verification {
+            let reference = conv.convertir(verif).ok().and_then(|_| conv.lire_rgba());
+            let Some((_, _, reference)) = reference else { return false };
+            let mut resultat = conv.convertir_dmabuf(img).map(|_| conv.lire_rgba());
+            if conv.dmabuf.as_ref().is_some_and(|d| d.simulation == "image-fausse") {
+                if let Ok(Some((_, _, importee))) = resultat.as_mut() {
+                    importee.fill(0);
+                }
+            }
+            match resultat {
+                Ok(Some((_, _, importee))) => match crate::rendu_dmabuf::ecart_rgba(&reference, &importee) {
+                    Some((moyen, forts)) if moyen < 2.0 && forts < 0.001 => {
+                        tracing::info!(
+                            "Affichage dmabuf : première image {}x{} {:?} vérifiée (écart moyen {:.3}/255 avec la copie, {:.4} % de pixels à plus de 8 niveaux) — import sans copie actif",
+                            img.largeur, img.hauteur, img.format, moyen, forts * 100.0
+                        );
+                        self.dmabuf_valide = Some(signature);
+                        true
+                    }
+                    autre => {
+                        let motif = match autre {
+                            Some((m, f)) => format!("image importée différente de la copie : écart moyen {m:.2}/255, {:.2} % de pixels à plus de 8 niveaux", f * 100.0),
+                            None => "taille relue différente".into(),
+                        };
+                        self.refuser_dmabuf(&motif);
+                        // On montre la copie, convertie à nouveau.
+                        self.convertisseur.as_mut().is_some_and(|c| c.convertir(verif).is_ok())
+                    }
+                },
+                Ok(None) => {
+                    self.refuser_dmabuf("relecture impossible");
+                    self.convertisseur.as_mut().is_some_and(|c| c.convertir(verif).is_ok())
+                }
+                Err(e) => {
+                    self.refuser_dmabuf(&e);
+                    self.convertisseur.as_mut().is_some_and(|c| c.convertir(verif).is_ok())
+                }
+            }
+        } else if self.dmabuf_valide == Some(signature) {
+            match conv.convertir_dmabuf(img) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.refuser_dmabuf(&e);
+                    false
+                }
+            }
+        } else {
+            // Format ou taille pas encore vérifiés (copie écartée par un saut) : image sautée, la
+            // suivante portera sa copie.
+            self.player.reverifier_dmabuf();
+            false
+        }
     }
 
     /// Texture egui de l'image courante : RGBA téléversée par egui, ou YUV converti par le GPU dans
@@ -1189,6 +1286,23 @@ impl App {
     /// change : survol, OSD, 60 Hz contre 24 i/s).
     fn texture_video(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) -> Option<egui::TextureId> {
         let generation = self.renderer.generation();
+        if let Some(img) = self.renderer.dmabuf() {
+            let deja = self.convertisseur.as_ref()?.generation == generation;
+            if !deja {
+                // Image non montrable : on marque quand même la génération (pas de nouvel essai à
+                // chaque rafraîchissement) et la texture garde l'image précédente.
+                let _ = self.convertir_dmabuf(&img);
+                self.convertisseur.as_mut()?.generation = generation;
+            }
+            let conv = self.convertisseur.as_mut()?;
+            if conv.taille_sortie() == (0, 0) {
+                return None;
+            }
+            if conv.texture_id.is_none() {
+                conv.texture_id = Some(frame.register_native_glow_texture(conv.texture_sortie()));
+            }
+            return conv.texture_id;
+        }
         if let Some(img) = self.renderer.yuv() {
             let conv = self.convertisseur.as_mut()?;
             if conv.generation != generation {
@@ -1229,8 +1343,15 @@ impl App {
 
     /// L'image YUV affichée, relue en RGBA dans la texture du convertisseur.
     fn rgba_yuv_affichee(&mut self) -> Option<(u32, u32, Vec<u8>)> {
-        let img = self.renderer.yuv()?;
         let generation = self.renderer.generation();
+        if let Some(img) = self.renderer.dmabuf() {
+            if self.convertisseur.as_ref()?.generation != generation {
+                let _ = self.convertir_dmabuf(&img);
+                self.convertisseur.as_mut()?.generation = generation;
+            }
+            return self.convertisseur.as_ref()?.lire_rgba();
+        }
+        let img = self.renderer.yuv()?;
         let conv = self.convertisseur.as_mut()?;
         if conv.generation != generation {
             conv.convertir(&img).ok()?;
@@ -3686,7 +3807,7 @@ impl App {
         // bouton après un clic ou un `Tab`) et bloquerait alors tous les raccourcis — l'audit de
         // l'interface s'est figé là-dessus. On lit l'état relevé à la fin de l'image précédente.
         let saisie_texte = self.saisie_texte_active;
-        let actions: Vec<crate::raccourcis::Action> = ctx.input(|i| {
+        let mut actions: Vec<crate::raccourcis::Action> = ctx.input(|i| {
             let mut v = Vec::new();
             for evt in &i.raw.events {
                 if let egui::Event::Key {
@@ -3724,6 +3845,18 @@ impl App {
             }
             v
         });
+        // Scénario de banc (`RMPLAYER_BANC_SCENARIO`) : actions dues, comme des touches pressées.
+        // L'interface se redessine pour les jouer à l'heure, même en pause.
+        if !self.scenario_banc.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let ecoule = self.debut.elapsed().as_millis() as u64;
+        while self.scenario_banc.last().is_some_and(|(ms, _)| *ms <= ecoule) {
+            if let Some((_, a)) = self.scenario_banc.pop() {
+                tracing::info!("Banc : action « {} » à {} ms (position {} ms)", a.id(), ecoule, self.player.current_position_ms());
+                actions.push(a);
+            }
+        }
         for action in actions {
             {
                     match action {
@@ -6028,4 +6161,32 @@ fn dessiner_fragment_ass(
         poser(painter, decaler(p.font_px * 0.03, 0.0), couleur);
     }
     true
+}
+
+/// Lit `RMPLAYER_BANC_SCENARIO` (`ms:action,ms:action`, actions désignées par `Action::id`) ; les
+/// entrées illisibles sont ignorées. Rangé du plus tardif au plus proche (on dépile la fin).
+fn scenario_banc(texte: &str) -> Vec<(u64, Action)> {
+    let mut v: Vec<(u64, Action)> = texte
+        .split(',')
+        .filter_map(|e| {
+            let (ms, id) = e.trim().split_once(':')?;
+            let action = Action::TOUTES.iter().find(|a| a.id() == id.trim())?;
+            Some((ms.trim().parse().ok()?, *action))
+        })
+        .collect();
+    v.sort_by_key(|(ms, _)| std::cmp::Reverse(*ms));
+    v
+}
+
+#[cfg(test)]
+mod tests_scenario_banc {
+    use super::*;
+
+    #[test]
+    fn scenario_lu_et_range() {
+        let v = scenario_banc("4000:image.capture, 1000:lecture.pause,x:y,2000:inconnue");
+        assert_eq!(v.len(), 2);
+        assert_eq!(v.last().map(|(ms, a)| (*ms, a.id())), Some((1000, "lecture.pause")));
+        assert!(scenario_banc("").is_empty());
+    }
 }

@@ -3159,6 +3159,7 @@ dependencies = [
  "image",
  "ksni",
  "libc",
+ "libloading",
  "parking_lot",
  "png",
  "rfd",

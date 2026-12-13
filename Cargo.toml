@@ -18,6 +18,9 @@ egui_extras = { version = "0.33", features = ["image"] }
 # Icônes de l'interface (police Phosphor, MIT) : trait et taille uniformes, à la
 # place des émojis monochromes d'egui qui faisaient « prototype ».
 egui-phosphor = "0.11"
+# Chargement de libEGL (import des surfaces VA-API en dmabuf, `src/rendu_dmabuf.rs`) : la même
+# bibliothèque que celle de glutin, ouverte à l'exécution (aucun lien imposé sous X11).
+libloading = "0.8"
 
 # MPRIS (touches média du bureau) : le bureau n'écoute que D-Bus. `blocking-api`
 # évite d'installer un exécuteur asynchrone dans le projet : le serveur vit dans

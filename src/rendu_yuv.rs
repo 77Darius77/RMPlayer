@@ -31,7 +31,8 @@ use eframe::egui_glow::ShaderVersion;
 use eframe::glow::{self, HasContext};
 
 use crate::config::Dither;
-use crate::player::{FormatYuv, ImageYuv};
+use crate::player::{FormatYuv, ImageDmabuf, ImageYuv};
+use crate::rendu_dmabuf::ImporteurDmabuf;
 
 /// Coefficients (Kr, Kb) de la matrice `SWS_CS_*` (valeurs de `libswscale/yuv2rgb.c`).
 fn kr_kb(coef: i32) -> (f32, f32) {
@@ -341,6 +342,11 @@ pub struct ConvertisseurYuv {
     pub texture_id: Option<egui::TextureId>,
     /// `VideoRenderer::generation` de l'image déjà convertie dans `sortie`.
     pub generation: u64,
+    /// Import des surfaces VA-API sans copie (étape 3, `rendu_dmabuf.rs`) ; `None` si le contexte
+    /// ne le permet pas (GLX, extension absente) ou après un refus.
+    pub dmabuf: Option<ImporteurDmabuf>,
+    /// La sonde a déjà eu lieu : jamais refaite, ni après un refus (`dmabuf` remis à `None`).
+    dmabuf_sonde: bool,
 }
 
 unsafe fn compiler(gl: &glow::Context, genre: u32, entete: &str, source: &str) -> Result<glow::Shader, String> {
@@ -444,6 +450,8 @@ impl ConvertisseurYuv {
                 dix_bits: false,
                 texture_id: None,
                 generation: u64::MAX,
+                dmabuf: None,
+                dmabuf_sonde: false,
             };
             conv.dix_bits = if !r16 {
                 tracing::info!("Rendu YUV : textures R16 absentes (OpenGL {gl_version}) — sources 10 bits converties par le CPU");
@@ -536,6 +544,11 @@ impl ConvertisseurYuv {
         tracing::info!("Rendu YUV : motif de tramage « {} » chargé ({n}×{n})", methode.libelle());
     }
 
+    /// Taille de la dernière image convertie ((0, 0) avant la première).
+    pub fn taille_sortie(&self) -> (u32, u32) {
+        self.taille
+    }
+
     /// La texture de sortie (RGBA, première ligne de l'image en `t = 0`, comme une texture egui).
     pub fn texture_sortie(&self) -> glow::Texture {
         self.sortie
@@ -580,8 +593,64 @@ impl ConvertisseurYuv {
                 envoyer(self.tex_v, r, glow::RED, cl, ch, &img.plans[taille_y + taille_c..]);
             }
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            let planaire = [self.tex_y, self.tex_u, self.tex_v];
+            self.dessiner(img.format, img.largeur, img.hauteur, img.coef, img.plage_complete, tramer, planaire)
+        }
+    }
 
-            if self.taille != (img.largeur, img.hauteur) {
+    /// Prépare l'import dmabuf (sonde du contexte : EGL, extensions). Journalise une fois le
+    /// résultat ; sans import, `dmabuf` reste `None` et le lecteur garde le rapatriement.
+    pub fn brancher_dmabuf(&mut self) {
+        if self.dmabuf_sonde {
+            return;
+        }
+        self.dmabuf_sonde = true;
+        match ImporteurDmabuf::nouveau(self.gl.clone()) {
+            Ok((imp, sonde)) => {
+                tracing::info!("Affichage dmabuf : sonde — {} → import disponible", sonde.resume());
+                self.dmabuf = Some(imp);
+            }
+            Err((motif, sonde)) => {
+                tracing::info!("Affichage dmabuf : sonde — {} → indisponible ({motif}), rapatriement conservé", sonde.resume());
+            }
+        }
+    }
+
+    /// Importe la surface de `img` (sans copie) et la convertit dans la texture de sortie.
+    pub fn convertir_dmabuf(&mut self, img: &Arc<ImageDmabuf>) -> Result<(), String> {
+        let imp = self.dmabuf.as_mut().ok_or("import dmabuf indisponible")?;
+        if !matches!(img.format, FormatYuv::Nv12 | FormatYuv::P010) || img.largeur == 0 || img.hauteur == 0 {
+            return Err(format!("format dmabuf inattendu ({:?})", img.format));
+        }
+        imp.importer(img)?;
+        let textures = [imp.tex_y, imp.tex_uv, imp.tex_uv];
+        let tramer = img.format.dix_bits() && img.tramage != Dither::Aucun;
+        if tramer {
+            unsafe { self.charger_motif(img.tramage) };
+        }
+        let r = unsafe { self.dessiner(img.format, img.largeur, img.hauteur, img.coef, img.plage_complete, tramer, textures) };
+        if let Some(imp) = self.dmabuf.as_mut() {
+            imp.apres_dessin();
+        }
+        r
+    }
+
+    /// Convertit les plans liés à `textures` (Y, U ou UV, V) dans la texture de sortie.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dessiner(
+        &mut self,
+        format: FormatYuv,
+        largeur: u32,
+        hauteur: u32,
+        coef: i32,
+        plage_complete: bool,
+        tramer: bool,
+        textures: [glow::Texture; 3],
+    ) -> Result<(), String> {
+        let gl = &self.gl;
+        let (l, h) = (largeur as i32, hauteur as i32);
+        {
+            if self.taille != (largeur, hauteur) {
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.sortie));
                 gl.tex_image_2d(
                     glow::TEXTURE_2D, 0, glow::RGBA8 as i32, l, h, 0, glow::RGBA, glow::UNSIGNED_BYTE,
@@ -595,10 +664,10 @@ impl ConvertisseurYuv {
                     gl.bind_texture(glow::TEXTURE_2D, None);
                     return Err(format!("tampon d'image incomplet (0x{etat:x})"));
                 }
-                self.taille = (img.largeur, img.hauteur);
+                self.taille = (largeur, hauteur);
             }
 
-            let (m, d) = matrice(img.coef, img.plage_complete, if img.format.dix_bits() { 10 } else { 8 });
+            let (m, d) = matrice(coef, plage_complete, if format.dix_bits() { 10 } else { 8 });
             // GLSL attend la matrice par colonnes.
             let colonnes = [
                 m[0][0], m[1][0], m[2][0],
@@ -615,10 +684,10 @@ impl ConvertisseurYuv {
             gl.use_program(Some(self.programme));
             gl.uniform_matrix_3_f32_slice(self.loc_m.as_ref(), false, &colonnes);
             gl.uniform_3_f32(self.loc_d.as_ref(), d[0], d[1], d[2]);
-            gl.uniform_1_i32(self.loc_nv12.as_ref(), img.format.semi_planaire() as i32);
-            gl.uniform_1_f32(self.loc_echelle.as_ref(), echelle(img.format));
+            gl.uniform_1_i32(self.loc_nv12.as_ref(), format.semi_planaire() as i32);
+            gl.uniform_1_f32(self.loc_echelle.as_ref(), echelle(format));
             gl.uniform_1_i32(self.loc_tramage.as_ref(), tramer as i32);
-            for (unite, tex) in [(0, self.tex_y), (1, self.tex_u), (2, self.tex_v), (3, self.tex_motif)] {
+            for (unite, tex) in [(0, textures[0]), (1, textures[1]), (2, textures[2]), (3, self.tex_motif)] {
                 gl.active_texture(glow::TEXTURE0 + unite);
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             }

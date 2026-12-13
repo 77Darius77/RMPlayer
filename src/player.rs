@@ -84,11 +84,62 @@ impl ImageYuv {
     }
 }
 
-/// Contenu d'une image prête : RGBA converti par le CPU (chemin historique), ou plans YUV
-/// convertis par le GPU au moment de l'affichage.
+/// Surface VA-API exportée en dmabuf (`AV_PIX_FMT_DRM_PRIME`, obtenue par `av_hwframe_map`).
+///
+/// **Durée de vie** : l'`AVFrame` DRM garde une référence sur la surface décodée (la
+/// correspondance créée par `av_hwframe_map` référence l'image source) ; tant qu'il vit, le
+/// décodeur ne peut pas réutiliser la surface. Le libérer (`Drop`) ferme les descripteurs de
+/// fichier (dmabuf) et rend la surface à la réserve du décodeur. L'interface le garde jusqu'à ce
+/// que le GPU ait fini de la lire (`rendu_dmabuf.rs`, barrière `glFenceSync`).
+pub struct CadreDrm(*mut AVFrame);
+
+// SAFETY : l'`AVFrame` n'est lu (descripteur) et libéré que par un seul propriétaire à la fois ;
+// les réserves de surfaces et les compteurs de références d'FFmpeg sont sûrs entre fils.
+unsafe impl Send for CadreDrm {}
+unsafe impl Sync for CadreDrm {}
+
+impl CadreDrm {
+    /// Le descripteur dmabuf (objets : fd, taille, modificateur ; couches : format DRM, plans).
+    pub fn descripteur(&self) -> Option<&AVDRMFrameDescriptor> {
+        unsafe {
+            if self.0.is_null() || (*self.0).data[0].is_null() {
+                return None;
+            }
+            Some(&*((*self.0).data[0] as *const AVDRMFrameDescriptor))
+        }
+    }
+}
+
+impl Drop for CadreDrm {
+    fn drop(&mut self) {
+        unsafe { av_frame_free(&mut self.0) };
+    }
+}
+
+/// Image restée dans le GPU (étape 3 de `docs/ETUDE-RENDU-YUV.md`) : mêmes paramètres de
+/// couleur qu'une `ImageYuv`, mais les plans sont dans la surface VA-API, importée par EGL au
+/// moment de l'affichage. Aucun octet n'a été copié par le processeur.
+pub struct ImageDmabuf {
+    /// `Nv12` ou `P010` (format des surfaces du décodeur).
+    pub format: FormatYuv,
+    pub largeur: u32,
+    pub hauteur: u32,
+    pub coef: i32,
+    pub plage_complete: bool,
+    pub tramage: crate::config::Dither,
+    pub cadre: CadreDrm,
+    /// Copie rapatriée de la même image, jointe à la **première** image dmabuf de chaque format
+    /// et taille : l'interface convertit les deux et les compare avant de faire confiance à
+    /// l'import (pilote qui accepterait l'image mais la lirait mal : image fausse ou noire).
+    pub verification: Option<ImageYuv>,
+}
+
+/// Contenu d'une image prête : RGBA converti par le CPU (chemin historique), plans YUV
+/// convertis par le GPU au moment de l'affichage, ou surface décodée importée sans copie.
 pub enum ContenuImage {
     Rgba(Vec<egui::Color32>),
     Yuv(ImageYuv),
+    Dmabuf(ImageDmabuf),
 }
 
 /// Une frame vidéo décodée, prête à l'affichage.
@@ -113,6 +164,9 @@ impl VideoFrame {
         match &self.data {
             ContenuImage::Rgba(p) => std::mem::size_of_val(p.as_slice()),
             ContenuImage::Yuv(y) => y.plans.len(),
+            // Rien en mémoire système : la surface est dans le GPU (le nombre d'images de la file
+            // reste borné par `IMAGES_PRETES_MAX`). La copie de vérification, elle, compte.
+            ContenuImage::Dmabuf(d) => d.verification.as_ref().map_or(0, |v| v.plans.len()),
         }
     }
 
@@ -122,7 +176,7 @@ impl VideoFrame {
     pub fn octets_rgba(&self) -> &[u8] {
         match &self.data {
             ContenuImage::Rgba(p) => bytemuck::cast_slice(p),
-            ContenuImage::Yuv(_) => &[],
+            ContenuImage::Yuv(_) | ContenuImage::Dmabuf(_) => &[],
         }
     }
 }
@@ -424,6 +478,13 @@ struct VideoStream {
     /// Tramage confié au shader pour une source 10 bits : `hdr.dither` si le plan tramait,
     /// `Aucun` sinon (tramage « aucun », mode « jamais »).
     tramage_shader: crate::config::Dither,
+    /// Décodeur ouvert avec des surfaces en réserve pour l'affichage dmabuf (`extra_hw_frames`) :
+    /// sans elles, garder 4 ou 5 surfaces côté interface affamerait le décodeur.
+    dmabuf_ouvert: bool,
+    /// L'export dmabuf a échoué pour ce flux : plus d'essai (repli sur le rapatriement).
+    dmabuf_echec: bool,
+    /// Format et taille de la dernière image dmabuf jointe à sa copie de vérification.
+    dmabuf_verifie: Option<(FormatYuv, u32, u32)>,
     /// Cadence annoncée par le flux (i/s) : sert au budget du repli CPU.
     fps_flux: f32,
     /// Avis à afficher une fois à l'écran (changement d'état HDR subi par l'utilisateur).
@@ -659,6 +720,11 @@ const MAX_PENDING_VIDEO: usize = 24;
 /// absorber un paquet lent sans que l'interface manque d'image, et bornent la mémoire (une image
 /// RGBA pèse 8 Mo en 1080p, 33 Mo en 4K).
 pub const IMAGES_PRETES_MAX: usize = 3;
+/// Surfaces VA-API ajoutées à la réserve du décodeur quand l'affichage dmabuf est permis
+/// (`extra_hw_frames`) : au plus `IMAGES_PRETES_MAX` images dmabuf dans la file
+/// (`VideoPlayer::permis_dmabuf`), l'image affichée, celle dont le GPU finit la lecture, et une de
+/// marge pour le décodage en cours.
+pub const SURFACES_DMABUF: usize = IMAGES_PRETES_MAX + 3;
 /// Plafond mémoire de la même file (~100 Mo) : trois images 4K RGBA (33 Mo chacune) y tiennent,
 /// une image plus grande (8K) y reste seule.
 pub const IMAGES_PRETES_OCTETS_MAX: usize = 100 * 1024 * 1024;
@@ -785,6 +851,9 @@ pub struct VideoPlayer {
     /// Le convertisseur accepte aussi les textures `R16`/`RG16` (sources 10 bits, étape 2) ;
     /// ne sert que si `rendu_yuv` est vrai.
     rendu_yuv_10: bool,
+    /// Affichage dmabuf permis (réglage `video.affichage_dmabuf` ET importeur EGL prêt côté
+    /// interface). Lu à l'ouverture du décodeur (réserve de surfaces) puis à chaque image.
+    affichage_dmabuf: bool,
     fps: f32,
     /// Frames vidéo décodées en attente d'affichage
     pending_video: VecDeque<VideoFrame>,
@@ -982,6 +1051,7 @@ impl VideoPlayer {
             last_frame_dims: (0, 0),
             rendu_yuv: false,
             rendu_yuv_10: false,
+            affichage_dmabuf: false,
             fps: 30.0,
             pending_video: VecDeque::new(),
             queued_video_packets: VecDeque::new(),
@@ -1067,6 +1137,44 @@ impl VideoPlayer {
         }
         self.rendu_yuv = actif;
         self.rendu_yuv_10 = dix_bits;
+    }
+
+    /// Autorise (ou non) l'affichage dmabuf (étape 3 de `docs/ETUDE-RENDU-YUV.md`). Effectif au
+    /// prochain chargement : la réserve de surfaces du décodeur se fixe à son ouverture.
+    pub fn set_affichage_dmabuf(&mut self, actif: bool) {
+        if self.affichage_dmabuf != actif {
+            tracing::info!(
+                "Affichage dmabuf (surface importée sans copie) {}",
+                if actif { "autorisé (effectif au prochain média)" } else { "coupé" }
+            );
+        }
+        self.affichage_dmabuf = actif;
+    }
+
+    /// Demande qu'une copie de vérification soit jointe à la prochaine image dmabuf : l'interface
+    /// a reçu une image d'un format ou d'une taille qu'elle n'a pas encore vérifiés (la copie
+    /// jointe a été écartée par un saut avant d'être affichée).
+    pub fn reverifier_dmabuf(&mut self) {
+        if let Some(vs) = self.video_stream.as_mut() {
+            vs.dmabuf_verifie = None;
+        }
+    }
+
+    /// L'image suivante peut-elle rester dans le GPU ? Rendu YUV et dmabuf permis, et moins de
+    /// `IMAGES_PRETES_MAX` images dmabuf déjà en attente (`en_cours` : celles décodées à l'instant,
+    /// pas encore dans la file) : pendant l'alimentation du son, la file peut monter à
+    /// `MAX_PENDING_VIDEO` images, que la réserve de surfaces ne couvrirait pas ; les suivantes
+    /// passent alors par le rapatriement.
+    fn permis_dmabuf(&self, en_cours: &[VideoFrame]) -> bool {
+        self.rendu_yuv
+            && self.affichage_dmabuf
+            && self
+                .pending_video
+                .iter()
+                .chain(en_cours.iter())
+                .filter(|f| matches!(f.data, ContenuImage::Dmabuf(_)))
+                .count()
+                < IMAGES_PRETES_MAX
     }
 
     /// Ce que le chemin YUV accepte pour l'image suivante : (8 bits, 10 bits).
@@ -2581,6 +2689,7 @@ impl VideoPlayer {
                         tracing::info!("Décodage logiciel imposé pour ce codec (VA-API non fiable sur MPEG-1/2)");
                     }
                     let attempts: &[bool] = if want_hw { &[true, false] } else { &[false] };
+                    let dmabuf_reserve = self.rendu_yuv && self.affichage_dmabuf;
 
                     for &use_hw in attempts {
                         if !codec_context.is_null() {
@@ -2598,6 +2707,12 @@ impl VideoPlayer {
                             (*codec_context).hw_device_ctx =
                                 av_buffer_ref(self.hw_device.unwrap());
                             (*codec_context).get_format = Some(select_hw_format);
+                            // Affichage dmabuf : l'interface garde des surfaces (file d'images
+                            // prêtes, image affichée, image dont le GPU finit la lecture). La
+                            // réserve VA-API étant de taille fixe, on l'agrandit d'autant.
+                            if dmabuf_reserve {
+                                (*codec_context).extra_hw_frames = SURFACES_DMABUF as c_int;
+                            }
                         }
                         if avcodec_open2(codec_context, codec, std::ptr::null_mut()) >= 0 {
                             opened = true;
@@ -2678,6 +2793,9 @@ impl VideoPlayer {
                         hdr_repli_motif: String::new(),
                         hdr_tramage_seul: false,
                         tramage_shader: crate::config::Dither::Aucun,
+                        dmabuf_ouvert: hw_requested && self.rendu_yuv && self.affichage_dmabuf,
+                        dmabuf_echec: false,
+                        dmabuf_verifie: None,
                         fps_flux: fps,
                         hdr_avis: None,
                         time_base: stream.time_base,
@@ -3263,10 +3381,11 @@ impl VideoPlayer {
                         let target = self.display_target;
                         let method = self.scaling_method.clone();
                         let couleur = (self.config_video.color_matrix, self.config_video.color_range);
+                        let dmabuf = self.permis_dmabuf(&decoded);
                         if let Some(data) =
                             scale_frame_to_rgba(
                                 vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
-                                self.permis_yuv(),
+                                self.permis_yuv(), dmabuf,
                             )
                         {
                             self.last_frame_dims = dims;
@@ -3337,10 +3456,11 @@ impl VideoPlayer {
                     let target = self.display_target;
                     let method = self.scaling_method.clone();
                     let couleur = (self.config_video.color_matrix, self.config_video.color_range);
+                    let dmabuf = self.permis_dmabuf(&[]);
                     if let Some(data) =
                         scale_frame_to_rgba(
                             vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
-                            self.permis_yuv(),
+                            self.permis_yuv(), dmabuf,
                         )
                     {
                         self.last_frame_dims = dims;
@@ -3846,7 +3966,7 @@ impl VideoPlayer {
         for _ in 0..64 {
             match self.pump_video_frame() {
                 // Image décodée avant la coupure (file non vidée sans saut) : écartée.
-                Some(frame) if matches!(frame.data, ContenuImage::Yuv(_)) => continue,
+                Some(frame) if matches!(frame.data, ContenuImage::Yuv(_) | ContenuImage::Dmabuf(_)) => continue,
                 Some(frame) => {
                     let atteinte = frame.pts_ms + 1 >= position_ms;
                     derniere = Some(frame);
@@ -7482,6 +7602,7 @@ unsafe fn scale_frame_to_rgba(
     gpu_filters: Option<&str>,
     dims_out: &mut (u32, u32),
     yuv_permis: (bool, bool),
+    dmabuf_permis: bool,
 ) -> Option<ContenuImage> {
     let (yuv_8, yuv_10) = yuv_permis;
     // --- Étape 2 de `docs/ETUDE-RENDU-YUV.md` : tramage 10 → 8 bits confié au shader. Quand la
@@ -7548,6 +7669,38 @@ unsafe fn scale_frame_to_rgba(
             gpu_filters
         };
         let reduction_utile = cible_w < (*frame).width || cible_h < (*frame).height;
+
+        // --- Étape 3 de `docs/ETUDE-RENDU-YUV.md` : affichage sans aucune copie. Sans filtre CPU
+        // ni réduction, la surface est exportée en dmabuf et l'interface l'importe telle quelle
+        // (EGLImage) : ni rapatriement, ni téléversement. Tout échec retombe ci-dessous, sur le
+        // rapatriement et le chemin YUV/RGBA habituels.
+        if dmabuf_permis && vs.dmabuf_ouvert && !vs.dmabuf_echec && filters_description.is_empty() && !reduction_utile {
+            let format_dmabuf = if format_decode == AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
+                Some(FormatYuv::Nv12)
+            } else if yuv_10 && format_decode == AVPixelFormat::AV_PIX_FMT_P010LE as c_int {
+                Some(FormatYuv::P010)
+            } else {
+                None
+            };
+            if let Some(format) = format_dmabuf {
+                let (coef, plage) = couleur_effective(frame, frame, couleur);
+                let tramage = if format.dix_bits() { vs.tramage_shader } else { crate::config::Dither::Aucun };
+                if let Some(img) = exporter_dmabuf(vs, frame, format, coef, plage == 1, tramage) {
+                    let chemin = 30 + tramage as u8;
+                    if vs.chemin_affichage != chemin {
+                        vs.chemin_affichage = chemin;
+                        tracing::info!(
+                            "Chemin d'affichage : surface VA-API importée sans copie (dmabuf, {}x{}, {:?}){}",
+                            img.largeur, img.hauteur, format,
+                            if format.dix_bits() { format!(" — tramage 10 → 8 bits par le shader : {}", tramage.libelle()) } else { String::new() }
+                        );
+                    }
+                    dims_out.0 = img.largeur;
+                    dims_out.1 = img.hauteur;
+                    return Some(ContenuImage::Dmabuf(img));
+                }
+            }
+        }
         tracing::debug!(
             "décision GPU : voulue={} reduction={} prefixe={:?} chaine_cpu={:?}",
             vs.echelle_gpu_voulue, reduction_utile, gpu_filters, filters_description
@@ -7843,6 +7996,90 @@ unsafe fn scale_frame_to_rgba(
     dims_out.0 = dw as u32;
     dims_out.1 = dh as u32;
     Some(ContenuImage::Rgba(buffer))
+}
+
+/// Exporte la surface VA-API `frame` en dmabuf (`av_hwframe_map` vers `AV_PIX_FMT_DRM_PRIME`,
+/// lecture seule : FFmpeg attend la fin du décodage, `vaSyncSurface`, puis appelle
+/// `vaExportSurfaceHandle`). `None` en cas d'échec, une fois pour toutes pour ce flux
+/// (`dmabuf_echec`) : l'image et les suivantes repassent par le rapatriement.
+///
+/// À la première image de chaque format et taille, une copie rapatriée est jointe
+/// (`ImageDmabuf::verification`) : l'interface ne fait confiance à l'import qu'après avoir
+/// comparé les deux conversions.
+unsafe fn exporter_dmabuf(
+    vs: &mut VideoStream,
+    frame: *mut AVFrame,
+    format: FormatYuv,
+    coef: i32,
+    plage_complete: bool,
+    tramage: crate::config::Dither,
+) -> Option<ImageDmabuf> {
+    let (largeur, hauteur) = ((*frame).width, (*frame).height);
+    if largeur <= 0 || hauteur <= 0 {
+        return None;
+    }
+    let mut drm = av_frame_alloc();
+    if drm.is_null() {
+        return None;
+    }
+    (*drm).format = AVPixelFormat::AV_PIX_FMT_DRM_PRIME as c_int;
+    let r = av_hwframe_map(drm, frame, AV_HWFRAME_MAP_READ as c_int);
+    if r < 0 {
+        av_frame_free(&mut drm);
+        vs.dmabuf_echec = true;
+        tracing::warn!("Affichage dmabuf : export de la surface VA-API refusé (code {r}) — repli sur le rapatriement");
+        return None;
+    }
+    let cadre = CadreDrm(drm);
+    let valide = cadre.descripteur().is_some_and(|d| {
+        let objets = d.nb_objects.clamp(0, 4) as usize;
+        objets >= 1
+            && (1..=2).contains(&d.nb_layers)
+            && d.objects[..objets].iter().all(|o| o.fd >= 0)
+    });
+    if !valide {
+        vs.dmabuf_echec = true;
+        tracing::warn!("Affichage dmabuf : descripteur dmabuf inattendu — repli sur le rapatriement");
+        return None;
+    }
+    vs.hw_active = true;
+    let signature = (format, largeur as u32, hauteur as u32);
+    let verification = if vs.dmabuf_verifie != Some(signature) {
+        vs.dmabuf_verifie = Some(signature);
+        let mut copie = av_frame_alloc();
+        let mut plans = None;
+        if !copie.is_null() && av_hwframe_transfer_data(copie, frame, 0) >= 0 {
+            plans = copier_plans(copie, format, largeur, hauteur);
+        }
+        av_frame_free(&mut copie);
+        let Some(plans) = plans else {
+            // Sans copie de vérification, pas d'image dmabuf non vérifiée : celle-ci passe par le
+            // rapatriement, la suivante réessaiera.
+            vs.dmabuf_verifie = None;
+            return None;
+        };
+        Some(ImageYuv {
+            format,
+            largeur: largeur as u32,
+            hauteur: hauteur as u32,
+            coef,
+            plage_complete,
+            tramage,
+            plans,
+        })
+    } else {
+        None
+    };
+    Some(ImageDmabuf {
+        format,
+        largeur: largeur as u32,
+        hauteur: hauteur as u32,
+        coef,
+        plage_complete,
+        tramage,
+        cadre,
+        verification,
+    })
 }
 
 /// Le format YUV à confier au GPU, ou `None` pour la conversion RGBA par swscale.
