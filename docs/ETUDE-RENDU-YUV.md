@@ -228,7 +228,8 @@ le HDR reste bloqué par winit, pas par l'affichage.
      décodeur ne la réutilise pas ; le libérer ferme les fd). `VideoFrame::octets()` vaut 0 pour
      ces images : la file reste bornée par `IMAGES_PRETES_MAX`. Choix par image dans
      `scale_frame_to_rgba` (`player.rs`) : réglage ET importeur prêt, surface NV12 (ou P010 si le
-     10 bits est permis), **aucun filtre CPU, aucune réduction** — sinon rapatriement comme avant.
+     10 bits est permis), **aucun filtre CPU** — sinon rapatriement comme avant. Réduction et
+     désentrelacement par le GPU : voir « Surface réduite » ci-dessous.
      Au plus 3 images dmabuf en file (`permis_dmabuf` : pendant l'alimentation du son la file peut
      monter à 24 images, les suivantes sont rapatriées), et la réserve VA-API, de taille fixe, est
      agrandie de `SURFACES_DMABUF` = 6 (`extra_hw_frames`) à l'ouverture du décodeur.
@@ -296,8 +297,70 @@ le HDR reste bloqué par winit, pas par l'affichage.
      le KWin virtuel prouve l'import, la synchronisation et l'image (captures identiques), mais pas
      la présentation par le compositeur réel. (b) La réduction `scale_vaapi` (fenêtre plus petite
      que la vidéo) rapatrie encore : sa sortie est une surface VA-API, exportable de la même façon
-     (gain attendu surtout en 4K affichée en fenêtre). (c) Activer le réglage en cours de lecture
+     (gain attendu surtout en 4K affichée en fenêtre) — **fait**, voir ci-dessous. (c) Activer le réglage en cours de lecture
      ne prend effet qu'au média suivant (réserve de surfaces fixée à l'ouverture).
+
+   - **Surface réduite, sans rapatriement non plus** (branche `affichage/dmabuf-reduit`). Le cas
+     le plus courant — vidéo 1080p ou 4K dans une fenêtre plus petite — passait par
+     `buffer → scale_vaapi → hwdownload → format` puis par le téléversement. Désormais, quand
+     l'affichage dmabuf est actif pour le flux (`dmabuf_actif` : réglage, rendu YUV et importeur
+     EGL prêts, décodeur ouvert avec sa réserve, aucun export refusé), le graphe **s'arrête après
+     `scale_vaapi`** (`description_chaine_gpu(…, surface = true)`) et rend une surface VA-API
+     réduite, exportée par le même `exporter_dmabuf`. Points de conception :
+     - **Un seul graphe pour les deux sorties.** L'image qui dépasse le quota de la file
+       (`permis_dmabuf` : 3 images dmabuf au plus) n'impose pas un autre graphe : la même surface
+       est rapatriée à la main (`av_hwframe_transfer_data` + `av_frame_copy_props`, l'équivalent
+       de `hwdownload`). Le mode entre dans la signature du graphe (`surface`/`rapatriement`) :
+       un refus d'import ou d'export reconstruit une fois avec `hwdownload`.
+     - **Réserve de sortie.** La sortie de `scale_vaapi` vient d'une réserve VA-API de taille
+       fixe (4 surfaces, `ff_filter_init_hw_frames`) ; `extra_hw_frames = SURFACES_DMABUF` (6) est
+       posé sur le filtre avant `avfilter_graph_config` (refus du graphe s'il est introuvable).
+       L'image exportée référence sa surface (`av_hwframe_map`) ; la référence de la sortie du
+       puits est rendue aussitôt. À chaque changement de taille, l'ancien graphe est libéré, mais
+       sa réserve vit tant qu'une image exportée la référence (compteur de `hw_frames_ctx`) :
+       aucune surface n'est rendue pendant que le GPU la lit, aucune ne fuit.
+     - **Vérification par taille.** La taille de sortie suit la fenêtre : la copie de
+       vérification est jointe à la première image de **chaque** (format, taille). Les deux côtés
+       gardent un ensemble borné (`SignaturesDmabuf`, 16 entrées, la plus ancienne oubliée) au lieu
+       d'une seule signature : revenir à une taille déjà vue (fenêtre ↔ plein écran) ne refait ni
+       copie ni comparaison. Même seuil qu'avant (< 2/255 et < 0,1 % de pixels à plus de 8 niveaux).
+     - **Désentrelacement.** `deinterlace_vaapi` est dans le même graphe, avant `scale_vaapi` :
+       une source entrelacée désentrelacée par le GPU est désormais exportée elle aussi (même à
+       taille native, `scale_vaapi` à l'identité).
+     - **Couleur et tramage** : balises de l'image d'origine (`couleur_effective`), tramage du
+       shader pour une sortie P010, comme pour la surface rapatriée.
+     - **Banc** : `RMPLAYER_BANC_TAILLES="ms:LxH,…"` (banc seulement) impose des tailles de fenêtre
+       pendant la lecture (`ViewportCommand::InnerSize`) ; le lanceur du banc relève toutes les
+       0,5 s les descripteurs de fichier du processus et le temps CPU de chaque fil.
+     - **Banc `verif-dmabuf` 15/15** (KWin virtuel ; nouvelles sections 10 à 15, section 6 récrite) :
+       fenêtre ↔ plein écran ↔ fenêtre en 1080p, **trois captures identiques** au réglage coupé
+       (0,000/255), aucun rapatriement ; redimensionnement pendant la lecture (10 tailles, 7
+       distinctes) : chaque taille vérifiée **une seule fois**, retours sans revérification,
+       **31 descripteurs de fichier du début à la fin** (aucune fuite de dmabuf), capture finale
+       identique ; saut en pause en fenêtre réduite (l'image suit, toujours en dmabuf réduit) ;
+       repli forcé en fenêtre réduite (un message, rapatriement, image intacte) ; **4K HEVC**
+       3840×2160 → 1212×682 en dmabuf, capture identique (0,000) ; **1080i** désentrelacé par
+       `deinterlace_vaapi` puis exporté, capture identique (0,000). Pièges : une mire 1080i en
+       mouvement donnait 6,8/255 d'écart entre les deux lancements — la pause tombait sur deux
+       images différentes (2920 contre 2960 ms) ; la mire est donc fixe (champs pair et impair
+       distincts). Modifier le script pendant qu'il tourne le casse (bash le lit au fil de l'eau).
+     - **Mesure** (section 15 : KWin virtuel, fenêtre d'image 1212×682, temps CPU par fil entre
+       4 et 12 s de lecture, réglage coupé = chemin d'avant, même binaire) :
+
+       | Source (VA-API) | fil de décodage | fil d'interface | processus | octets copiés/image |
+       |---|---|---|---|---|
+       | H.264 1080p (NV12) | 1,0 → **0,4 %** | 1,0 → 1,0 % | 2,3 → **1,8 %** | 3 × 1 210 Kio → **0** |
+       | HEVC 4K (NV12) | 1,3 → **0,4 %** | 1,2 → 0,9 % | 2,9 → **1,7 %** | 3 × 1 210 Kio → **0** |
+
+       « Octets copiés » : rapatriement de la surface réduite, copie des plans, téléversement
+       (calculés sur la taille de sortie ; en dmabuf, seule la première image de chaque taille
+       est copiée, pour la vérification). Les pourcentages sont faibles dans les deux cas parce
+       que la réduction se faisait déjà dans le GPU : le gain porte sur les 3,5 Mo par image (soit
+       ~85 Mo/s à 24 i/s) qui ne traversent plus la mémoire, et sur le fil de décodage (÷ 2,5 à 3).
+     - **Autres bancs** (Xvfb privé, `env -u WAYLAND_DISPLAY`, `/usr/bin` en tête du `PATH`,
+       copies pointant sur cette copie de travail) : `verif-rendu-yuv` 14/14, `verif-capture` 9/9,
+       `verif-filtres` 20/20, `verif-saut-pause` 5/5, `audit-menus` 31/31, 255 tests unitaires,
+       compilation sans avertissement. Aucun seuil changé ; le réglage par défaut est inchangé.
 
 Chaque étape garde l'ancien chemin derrière un réglage (`video.rendu_yuv`), pour comparer et
 revenir en arrière.

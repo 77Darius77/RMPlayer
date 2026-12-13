@@ -126,14 +126,18 @@ pub struct App {
     gl: Option<std::sync::Arc<eframe::glow::Context>>,
     /// Conversion YUV → RVB par le GPU (`rendu_yuv.rs`) ; `None` si indisponible ou refusée.
     convertisseur: Option<crate::rendu_yuv::ConvertisseurYuv>,
-    /// Format et taille d'image dmabuf dont la première image a été vérifiée (import identique à
-    /// la copie rapatriée) : seules celles-là sont affichées sans copie.
-    dmabuf_valide: Option<(crate::player::FormatYuv, u32, u32)>,
+    /// Formats et tailles d'image dmabuf dont la première image a été vérifiée (import identique à
+    /// la copie rapatriée) : seules celles-là sont affichées sans copie. Plusieurs : la taille des
+    /// surfaces réduites par `scale_vaapi` suit celle de la fenêtre.
+    dmabuf_valide: crate::player::SignaturesDmabuf,
     /// Scénario d'un banc qui tourne sous Wayland, sans outil d'envoi de touches
     /// (`verif-dmabuf.sh`) : `RMPLAYER_BANC_SCENARIO="3000:image.capture,4000:image.miroir_h"`,
     /// des actions de raccourci (`Action::id`) déclenchées à tant de millisecondes du lancement,
     /// comme si leur touche avait été pressée. Rangé du plus tardif au plus proche.
     scenario_banc: Vec<(u64, Action)>,
+    /// Tailles de fenêtre imposées par un banc (`RMPLAYER_BANC_TAILLES="2000:1280x800,3000:900x600"`) :
+    /// redimensionnement pendant la lecture sans outil de fenêtrage. Même rangement.
+    tailles_banc: Vec<(u64, (f32, f32))>,
     debut: std::time::Instant,
     /// Table des raccourcis effective (défauts + personnalisation).
     pub(crate) raccourcis: TableauRaccourcis,
@@ -911,8 +915,9 @@ impl App {
             video_texture_generation: 0,
             gl: None,
             convertisseur: None,
-            dmabuf_valide: None,
+            dmabuf_valide: Default::default(),
             scenario_banc: scenario_banc(&std::env::var("RMPLAYER_BANC_SCENARIO").unwrap_or_default()),
+            tailles_banc: tailles_banc(&std::env::var("RMPLAYER_BANC_TAILLES").unwrap_or_default()),
             debut: std::time::Instant::now(),
             raccourcis,
             pistes_choisies: crate::pistes::PistesChoisies::load(),
@@ -1212,7 +1217,7 @@ impl App {
         if self.convertisseur.as_mut().and_then(|c| c.dmabuf.take()).is_some() {
             tracing::warn!("Affichage dmabuf refusé ({motif}) — retour au rendu avec rapatriement");
         }
-        self.dmabuf_valide = None;
+        self.dmabuf_valide.vider();
         self.appliquer_rendu_yuv();
     }
 
@@ -1242,7 +1247,7 @@ impl App {
                             "Affichage dmabuf : première image {}x{} {:?} vérifiée (écart moyen {:.3}/255 avec la copie, {:.4} % de pixels à plus de 8 niveaux) — import sans copie actif",
                             img.largeur, img.hauteur, img.format, moyen, forts * 100.0
                         );
-                        self.dmabuf_valide = Some(signature);
+                        self.dmabuf_valide.noter(signature);
                         true
                     }
                     autre => {
@@ -1264,7 +1269,7 @@ impl App {
                     self.convertisseur.as_mut().is_some_and(|c| c.convertir(verif).is_ok())
                 }
             }
-        } else if self.dmabuf_valide == Some(signature) {
+        } else if self.dmabuf_valide.contient(signature) {
             match conv.convertir_dmabuf(img) {
                 Ok(()) => true,
                 Err(e) => {
@@ -3847,10 +3852,16 @@ impl App {
         });
         // Scénario de banc (`RMPLAYER_BANC_SCENARIO`) : actions dues, comme des touches pressées.
         // L'interface se redessine pour les jouer à l'heure, même en pause.
-        if !self.scenario_banc.is_empty() {
+        if !self.scenario_banc.is_empty() || !self.tailles_banc.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let ecoule = self.debut.elapsed().as_millis() as u64;
+        while self.tailles_banc.last().is_some_and(|(ms, _)| *ms <= ecoule) {
+            if let Some((_, (l, h))) = self.tailles_banc.pop() {
+                tracing::info!("Banc : taille de fenêtre {l}x{h} à {ecoule} ms");
+                self.pending_viewport_cmds.push(egui::ViewportCommand::InnerSize(egui::vec2(l, h)));
+            }
+        }
         while self.scenario_banc.last().is_some_and(|(ms, _)| *ms <= ecoule) {
             if let Some((_, a)) = self.scenario_banc.pop() {
                 tracing::info!("Banc : action « {} » à {} ms (position {} ms)", a.id(), ecoule, self.player.current_position_ms());
@@ -6178,6 +6189,22 @@ fn scenario_banc(texte: &str) -> Vec<(u64, Action)> {
     v
 }
 
+/// Lit `RMPLAYER_BANC_TAILLES` (`ms:LxH,ms:LxH`, tailles de fenêtre en points) ; mêmes règles que
+/// `scenario_banc`.
+fn tailles_banc(texte: &str) -> Vec<(u64, (f32, f32))> {
+    let mut v: Vec<(u64, (f32, f32))> = texte
+        .split(',')
+        .filter_map(|e| {
+            let (ms, taille) = e.trim().split_once(':')?;
+            let (l, h) = taille.trim().split_once('x')?;
+            let (l, h): (f32, f32) = (l.parse().ok()?, h.parse().ok()?);
+            (l >= 64.0 && h >= 64.0).then_some((ms.trim().parse().ok()?, (l, h)))
+        })
+        .collect();
+    v.sort_by_key(|(ms, _)| std::cmp::Reverse(*ms));
+    v
+}
+
 #[cfg(test)]
 mod tests_scenario_banc {
     use super::*;
@@ -6188,5 +6215,12 @@ mod tests_scenario_banc {
         assert_eq!(v.len(), 2);
         assert_eq!(v.last().map(|(ms, a)| (*ms, a.id())), Some((1000, "lecture.pause")));
         assert!(scenario_banc("").is_empty());
+    }
+
+    #[test]
+    fn tailles_lues_et_rangees() {
+        let v = tailles_banc("3000:900x600, 1000:1280x800,x:y,2000:10x10,4000:abc");
+        assert_eq!(v, vec![(3000, (900.0, 600.0)), (1000, (1280.0, 800.0))]);
+        assert!(tailles_banc("").is_empty());
     }
 }

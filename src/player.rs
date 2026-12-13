@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
 use std::time::Duration;
 
@@ -132,6 +132,43 @@ pub struct ImageDmabuf {
     /// et taille : l'interface convertit les deux et les compare avant de faire confiance à
     /// l'import (pilote qui accepterait l'image mais la lirait mal : image fausse ou noire).
     pub verification: Option<ImageYuv>,
+}
+
+/// Format et taille d'une image dmabuf : ce que vérifie la copie jointe à la première image.
+pub type SignatureDmabuf = (FormatYuv, u32, u32);
+
+/// Ensemble borné de signatures dmabuf (vérifiées côté interface, ou déjà accompagnées d'une copie
+/// côté décodage). Borné à `SIGNATURES_DMABUF_MAX` : au-delà, la plus ancienne est oubliée (elle
+/// sera simplement vérifiée de nouveau si elle revient) — un redimensionnement à la souris fait
+/// passer par des dizaines de tailles.
+#[derive(Debug, Default, Clone)]
+pub struct SignaturesDmabuf(Vec<SignatureDmabuf>);
+
+pub const SIGNATURES_DMABUF_MAX: usize = 16;
+
+impl SignaturesDmabuf {
+    pub fn contient(&self, s: SignatureDmabuf) -> bool {
+        self.0.contains(&s)
+    }
+    pub fn noter(&mut self, s: SignatureDmabuf) {
+        if self.contient(s) {
+            return;
+        }
+        if self.0.len() >= SIGNATURES_DMABUF_MAX {
+            self.0.remove(0);
+        }
+        self.0.push(s);
+    }
+    pub fn retirer(&mut self, s: SignatureDmabuf) {
+        self.0.retain(|&x| x != s);
+    }
+    pub fn vider(&mut self) {
+        self.0.clear();
+    }
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// Contenu d'une image prête : RGBA converti par le CPU (chemin historique), plans YUV
@@ -483,8 +520,10 @@ struct VideoStream {
     dmabuf_ouvert: bool,
     /// L'export dmabuf a échoué pour ce flux : plus d'essai (repli sur le rapatriement).
     dmabuf_echec: bool,
-    /// Format et taille de la dernière image dmabuf jointe à sa copie de vérification.
-    dmabuf_verifie: Option<(FormatYuv, u32, u32)>,
+    /// Formats et tailles d'image dmabuf déjà joints à leur copie de vérification : la taille des
+    /// surfaces réduites par `scale_vaapi` suit celle de la fenêtre, et revenir à une taille déjà
+    /// vérifiée (fenêtre ↔ plein écran) ne refait pas de copie.
+    dmabuf_verifie: SignaturesDmabuf,
     /// Cadence annoncée par le flux (i/s) : sert au budget du repli CPU.
     fps_flux: f32,
     /// Avis à afficher une fois à l'écran (changement d'état HDR subi par l'utilisateur).
@@ -1156,8 +1195,14 @@ impl VideoPlayer {
     /// jointe a été écartée par un saut avant d'être affichée).
     pub fn reverifier_dmabuf(&mut self) {
         if let Some(vs) = self.video_stream.as_mut() {
-            vs.dmabuf_verifie = None;
+            vs.dmabuf_verifie.vider();
         }
+    }
+
+    /// Affichage dmabuf actif (rendu YUV et import EGL prêts) : la chaîne GPU sort alors des
+    /// surfaces, exportées ou rapatriées image par image selon `permis_dmabuf`.
+    fn dmabuf_actif(&self) -> bool {
+        self.rendu_yuv && self.affichage_dmabuf
     }
 
     /// L'image suivante peut-elle rester dans le GPU ? Rendu YUV et dmabuf permis, et moins de
@@ -1166,8 +1211,7 @@ impl VideoPlayer {
     /// `MAX_PENDING_VIDEO` images, que la réserve de surfaces ne couvrirait pas ; les suivantes
     /// passent alors par le rapatriement.
     fn permis_dmabuf(&self, en_cours: &[VideoFrame]) -> bool {
-        self.rendu_yuv
-            && self.affichage_dmabuf
+        self.dmabuf_actif()
             && self
                 .pending_video
                 .iter()
@@ -2795,7 +2839,7 @@ impl VideoPlayer {
                         tramage_shader: crate::config::Dither::Aucun,
                         dmabuf_ouvert: hw_requested && self.rendu_yuv && self.affichage_dmabuf,
                         dmabuf_echec: false,
-                        dmabuf_verifie: None,
+                        dmabuf_verifie: SignaturesDmabuf::default(),
                         fps_flux: fps,
                         hdr_avis: None,
                         time_base: stream.time_base,
@@ -3381,7 +3425,7 @@ impl VideoPlayer {
                         let target = self.display_target;
                         let method = self.scaling_method.clone();
                         let couleur = (self.config_video.color_matrix, self.config_video.color_range);
-                        let dmabuf = self.permis_dmabuf(&decoded);
+                        let dmabuf = (self.dmabuf_actif(), self.permis_dmabuf(&decoded));
                         if let Some(data) =
                             scale_frame_to_rgba(
                                 vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
@@ -3456,7 +3500,7 @@ impl VideoPlayer {
                     let target = self.display_target;
                     let method = self.scaling_method.clone();
                     let couleur = (self.config_video.color_matrix, self.config_video.color_range);
-                    let dmabuf = self.permis_dmabuf(&[]);
+                    let dmabuf = (self.dmabuf_actif(), self.permis_dmabuf(&[]));
                     if let Some(data) =
                         scale_frame_to_rgba(
                             vs, frame, target, &method, couleur, &filters, chaine_gpu, &mut dims,
@@ -7249,13 +7293,20 @@ impl Drop for GpuChain {
 /// Renvoie `None` si le pilote refuse l'échelle matérielle : l'appelant retombe
 /// alors sur le rapatriement simple. C'est le cas prévu, pas une erreur — certains
 /// pilotes n'exposent pas `scale_vaapi` (comme `procamp_vaapi` ici).
-unsafe fn chaine_gpu_rapatrier(
+///
+/// **`surface`** (affichage dmabuf actif pour ce flux) : le graphe s'arrête après `scale_vaapi`
+/// et rend une image **VA-API** (surface réduite, réserve de taille fixe agrandie de
+/// `SURFACES_DMABUF`), que l'appelant exporte en dmabuf ou rapatrie lui-même. Un seul graphe sert
+/// donc les deux cas : une image qui dépasse le quota dmabuf de la file ne reconstruit rien (un
+/// désentrelaceur y perdrait son état).
+unsafe fn chaine_gpu(
     vs: &mut VideoStream,
     frame: *mut AVFrame,
     dw: i32,
     dh: i32,
     prefixe: &str,
     format_sortie: &str,
+    surface: bool,
 ) -> Option<*mut AVFrame> {
     if (*frame).hw_frames_ctx.is_null() || dw < 16 || dh < 16 {
         tracing::debug!(
@@ -7267,9 +7318,10 @@ unsafe fn chaine_gpu_rapatrier(
         return None;
     }
     let signature = format!(
-        "{}|{}|{}x{}|{}x{}|{}|{}/{}",
+        "{}|{}|{}|{}x{}|{}x{}|{}|{}/{}",
         prefixe,
         format_sortie,
+        if surface { "surface" } else { "rapatriement" },
         (*frame).width,
         (*frame).height,
         dw,
@@ -7286,7 +7338,7 @@ unsafe fn chaine_gpu_rapatrier(
     };
     if reconstruire {
         vs.gpu_chain = None; // libère l'ancien graphe (Drop)
-        match construire_chaine_gpu(frame, dw, dh, prefixe, format_sortie, vs.time_base, signature) {
+        match construire_chaine_gpu(frame, dw, dh, prefixe, format_sortie, surface, vs.time_base, signature) {
             Ok(c) => vs.gpu_chain = Some(Box::new(c)),
             Err(raison) => {
                 tracing::debug!("chaîne GPU indisponible : {}", raison);
@@ -7336,13 +7388,29 @@ unsafe fn chaine_gpu_rapatrier(
     Some(derniere)
 }
 
-/// Construit le graphe GPU décrit par `prefixe` + `scale_vaapi` + `hwdownload`.
+/// Description du graphe GPU : `prefixe` + `scale_vaapi`, suivis de `hwdownload` sauf quand la
+/// surface réduite doit sortir telle quelle (`surface`, affichage dmabuf).
+fn description_chaine_gpu(prefixe: &str, dw: i32, dh: i32, format_sortie: &str, surface: bool) -> String {
+    format!(
+        "{}{}scale_vaapi=w={}:h={}:format={f}{}",
+        prefixe,
+        if prefixe.is_empty() { "" } else { "," },
+        dw,
+        dh,
+        if surface { String::new() } else { format!(",hwdownload,format={format_sortie}") },
+        f = format_sortie
+    )
+}
+
+/// Construit le graphe GPU décrit par `description_chaine_gpu`.
+#[allow(clippy::too_many_arguments)]
 unsafe fn construire_chaine_gpu(
     frame: *mut AVFrame,
     dw: i32,
     dh: i32,
     prefixe: &str,
     format_sortie: &str,
+    surface: bool,
     time_base: AVRational,
     signature: String,
 ) -> Result<GpuChain, String> {
@@ -7350,14 +7418,7 @@ unsafe fn construire_chaine_gpu(
     if graph.is_null() {
         return Err("allocation du graphe".to_string());
     }
-    let Ok(desc) = CString::new(format!(
-        "{}{}scale_vaapi=w={}:h={}:format={f},hwdownload,format={f}",
-        prefixe,
-        if prefixe.is_empty() { "" } else { "," },
-        dw,
-        dh,
-        f = format_sortie
-    )) else {
+    let Ok(desc) = CString::new(description_chaine_gpu(prefixe, dw, dh, format_sortie, surface)) else {
         avfilter_graph_free(&mut graph);
         return Err("description refusée".to_string());
     };
@@ -7458,6 +7519,24 @@ unsafe fn construire_chaine_gpu(
     if ret < 0 {
         avfilter_graph_free(&mut graph);
         return Err(format!("description « {} » refusée ({})", prefixe, av_error_text(ret)));
+    }
+    if surface {
+        // La sortie de `scale_vaapi` vient d'une réserve VA-API de taille FIXE (4 surfaces par
+        // défaut, `ff_filter_init_hw_frames`) : l'interface en garde jusqu'à `SURFACES_DMABUF`
+        // (file d'images prêtes, image affichée, image dont le GPU finit la lecture), qu'on ajoute
+        // donc à la réserve. Le champ doit être posé avant `avfilter_graph_config`.
+        let mut trouve = false;
+        for i in 0..(*graph).nb_filters as usize {
+            let f = *(*graph).filters.add(i);
+            if !f.is_null() && !(*f).filter.is_null() && CStr::from_ptr((*(*f).filter).name).to_bytes() == b"scale_vaapi" {
+                (*f).extra_hw_frames = SURFACES_DMABUF as c_int;
+                trouve = true;
+            }
+        }
+        if !trouve {
+            avfilter_graph_free(&mut graph);
+            return Err("scale_vaapi introuvable dans le graphe".to_string());
+        }
     }
     let ret = avfilter_graph_config(graph, std::ptr::null_mut());
     if ret < 0 {
@@ -7602,9 +7681,12 @@ unsafe fn scale_frame_to_rgba(
     gpu_filters: Option<&str>,
     dims_out: &mut (u32, u32),
     yuv_permis: (bool, bool),
-    dmabuf_permis: bool,
+    dmabuf: (bool, bool),
 ) -> Option<ContenuImage> {
     let (yuv_8, yuv_10) = yuv_permis;
+    // (affichage dmabuf actif pour ce flux, cette image-ci peut rester dans le GPU) : le second
+    // est faux quand la file contient déjà `IMAGES_PRETES_MAX` images dmabuf.
+    let (dmabuf_actif, dmabuf_permis) = dmabuf;
     // --- Étape 2 de `docs/ETUDE-RENDU-YUV.md` : tramage 10 → 8 bits confié au shader. Quand la
     // chaîne se réduit à l'étage HDR et que cet étage ne fait que tramer (SDR 10 bits, ni conversion
     // tonale ni débanding), il est sauté : les plans 10 bits partent au GPU et le shader trame avec
@@ -7705,9 +7787,12 @@ unsafe fn scale_frame_to_rgba(
             "décision GPU : voulue={} reduction={} prefixe={:?} chaine_cpu={:?}",
             vs.echelle_gpu_voulue, reduction_utile, gpu_filters, filters_description
         );
+        // Affichage dmabuf actif : la chaîne GPU s'arrête après `scale_vaapi` et rend la surface
+        // réduite (et/ou désentrelacée), exportée ci-dessous sans rapatriement.
+        let surface_gpu = dmabuf_actif && vs.dmabuf_ouvert && !vs.dmabuf_echec;
         if vs.echelle_gpu_voulue && (reduction_utile || gpu_filters.is_some()) {
             if let Some(prefixe) = prefixe_gpu {
-                if let Some(software) = chaine_gpu_rapatrier(vs, frame, cible_w, cible_h, prefixe, format_gpu)
+                if let Some(sortie) = chaine_gpu(vs, frame, cible_w, cible_h, prefixe, format_gpu, surface_gpu)
                 {
                     if !vs.echelle_gpu_active {
                         vs.echelle_gpu_active = true;
@@ -7736,9 +7821,24 @@ unsafe fn scale_frame_to_rgba(
                             format_gpu
                         );
                     }
-                    transferred = software;
-                    source = software;
-                    filtres_faits_par_gpu = !prefixe.is_empty();
+                    let software = if surface_gpu {
+                        match exporter_ou_rapatrier(vs, frame, sortie, format_gpu, couleur, dmabuf_permis, prefixe) {
+                            Sortie::Dmabuf(img) => {
+                                dims_out.0 = img.largeur;
+                                dims_out.1 = img.hauteur;
+                                return Some(ContenuImage::Dmabuf(img));
+                            }
+                            Sortie::Rapatriee(s) => s,
+                            Sortie::Echec => std::ptr::null_mut(),
+                        }
+                    } else {
+                        sortie
+                    };
+                    if !software.is_null() {
+                        transferred = software;
+                        source = software;
+                        filtres_faits_par_gpu = !prefixe.is_empty();
+                    }
                 }
             }
         }
@@ -7998,6 +8098,70 @@ unsafe fn scale_frame_to_rgba(
     Some(ContenuImage::Rgba(buffer))
 }
 
+/// Ce que devient la surface rendue par la chaîne GPU en mode `surface`.
+enum Sortie {
+    /// Exportée en dmabuf : aucune copie.
+    Dmabuf(ImageDmabuf),
+    /// Rapatriée en mémoire système (quota dmabuf de la file atteint, ou export refusé) : même
+    /// résultat que `hwdownload` dans le graphe.
+    Rapatriee(*mut AVFrame),
+    /// Rapatriement impossible : l'appelant rapatrie l'image d'origine.
+    Echec,
+}
+
+/// Exporte la surface réduite `sortie` (VA-API, rendue par `chaine_gpu` en mode `surface`) ou, si
+/// l'image ne peut pas rester dans le GPU, la rapatrie. Libère `sortie` dans tous les cas (l'image
+/// exportée garde sa propre référence sur la surface, par `av_hwframe_map`).
+unsafe fn exporter_ou_rapatrier(
+    vs: &mut VideoStream,
+    origine: *mut AVFrame,
+    sortie: *mut AVFrame,
+    format_gpu: &str,
+    couleur: (crate::config::ColorMatrix, crate::config::ColorRange),
+    dmabuf_permis: bool,
+    prefixe: &str,
+) -> Sortie {
+    let mut sortie = sortie;
+    if dmabuf_permis && !vs.dmabuf_echec {
+        let format = if format_gpu == "p010" { FormatYuv::P010 } else { FormatYuv::Nv12 };
+        // Balises de couleur : celles de l'image d'origine (`couleur_effective`), comme pour la
+        // même surface rapatriée.
+        let (coef, plage) = couleur_effective(origine, sortie, couleur);
+        let tramage = if format.dix_bits() { vs.tramage_shader } else { crate::config::Dither::Aucun };
+        if let Some(img) = exporter_dmabuf(vs, sortie, format, coef, plage == 1, tramage) {
+            let chemin = 40 + tramage as u8;
+            if vs.chemin_affichage != chemin {
+                vs.chemin_affichage = chemin;
+                tracing::info!(
+                    "Chemin d'affichage : surface VA-API importée sans copie (dmabuf, {}x{} → {}x{} par le GPU : {}scale_vaapi, {:?}){}",
+                    (*origine).width, (*origine).height, img.largeur, img.hauteur,
+                    if prefixe.is_empty() { "" } else { "deinterlace_vaapi + " },
+                    format,
+                    if format.dix_bits() { format!(" — tramage 10 → 8 bits par le shader : {}", tramage.libelle()) } else { String::new() }
+                );
+            }
+            av_frame_free(&mut sortie);
+            return Sortie::Dmabuf(img);
+        }
+    }
+    let mut software = av_frame_alloc();
+    let ok = !software.is_null()
+        && av_hwframe_transfer_data(software, sortie, 0) >= 0
+        // Comme `hwdownload` : horodatages et balises suivent (le transfert seul ne les copie pas).
+        && av_frame_copy_props(software, sortie) >= 0;
+    av_frame_free(&mut sortie);
+    if ok {
+        Sortie::Rapatriee(software)
+    } else {
+        av_frame_free(&mut software);
+        vs.hw_failures += 1;
+        if vs.hw_failures <= 3 {
+            tracing::warn!("Rapatriement d'une surface réduite par le GPU impossible (échec n°{})", vs.hw_failures);
+        }
+        Sortie::Echec
+    }
+}
+
 /// Exporte la surface VA-API `frame` en dmabuf (`av_hwframe_map` vers `AV_PIX_FMT_DRM_PRIME`,
 /// lecture seule : FFmpeg attend la fin du décodage, `vaSyncSurface`, puis appelle
 /// `vaExportSurfaceHandle`). `None` en cas d'échec, une fois pour toutes pour ce flux
@@ -8044,8 +8208,8 @@ unsafe fn exporter_dmabuf(
     }
     vs.hw_active = true;
     let signature = (format, largeur as u32, hauteur as u32);
-    let verification = if vs.dmabuf_verifie != Some(signature) {
-        vs.dmabuf_verifie = Some(signature);
+    let verification = if !vs.dmabuf_verifie.contient(signature) {
+        vs.dmabuf_verifie.noter(signature);
         let mut copie = av_frame_alloc();
         let mut plans = None;
         if !copie.is_null() && av_hwframe_transfer_data(copie, frame, 0) >= 0 {
@@ -8055,7 +8219,7 @@ unsafe fn exporter_dmabuf(
         let Some(plans) = plans else {
             // Sans copie de vérification, pas d'image dmabuf non vérifiée : celle-ci passe par le
             // rapatriement, la suivante réessaiera.
-            vs.dmabuf_verifie = None;
+            vs.dmabuf_verifie.retirer(signature);
             return None;
         };
         Some(ImageYuv {
@@ -8897,6 +9061,37 @@ mod tests_reseau {
         assert!(delai.depasse());
         delai.desarmer();
         assert!(!delai.depasse(), "une opération suivante ne doit pas être interrompue");
+    }
+
+    #[test]
+    fn la_chaine_gpu_s_arrete_apres_scale_vaapi_en_mode_surface() {
+        assert_eq!(
+            description_chaine_gpu("", 1280, 720, "nv12", false),
+            "scale_vaapi=w=1280:h=720:format=nv12,hwdownload,format=nv12"
+        );
+        assert_eq!(description_chaine_gpu("", 1280, 720, "p010", true), "scale_vaapi=w=1280:h=720:format=p010");
+        assert_eq!(
+            description_chaine_gpu("deinterlace_vaapi", 1920, 1080, "nv12", true),
+            "deinterlace_vaapi,scale_vaapi=w=1920:h=1080:format=nv12"
+        );
+    }
+
+    #[test]
+    fn signatures_dmabuf_bornees() {
+        let mut s = SignaturesDmabuf::default();
+        s.noter((FormatYuv::Nv12, 1280, 720));
+        s.noter((FormatYuv::Nv12, 1280, 720));
+        assert_eq!(s.len(), 1);
+        for i in 0..SIGNATURES_DMABUF_MAX as u32 {
+            s.noter((FormatYuv::Nv12, 100 + i, 100));
+        }
+        assert_eq!(s.len(), SIGNATURES_DMABUF_MAX);
+        assert!(!s.contient((FormatYuv::Nv12, 1280, 720)), "la plus ancienne est oubliée");
+        assert!(s.contient((FormatYuv::Nv12, 100 + SIGNATURES_DMABUF_MAX as u32 - 1, 100)));
+        s.retirer((FormatYuv::Nv12, 100, 100));
+        assert!(!s.contient((FormatYuv::Nv12, 100, 100)));
+        s.vider();
+        assert_eq!(s.len(), 0);
     }
 
     #[test]
