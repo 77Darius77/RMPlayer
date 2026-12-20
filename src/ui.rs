@@ -257,6 +257,8 @@ pub struct App {
     /// Le démarrage de MPRIS a-t-il déjà été tenté ? (Un échec ne doit pas être
     /// retenté à chaque image : la connexion D-Bus coûte quelques millisecondes.)
     mpris_demande: bool,
+    /// Anti-veille : écran et mise en veille bloqués pendant la lecture (`src/veille.rs`).
+    anti_veille: crate::veille::AntiVeille,
     /// Icône de la zone de notification (si `interface.tray_icon`).
     pub(crate) tray: Option<crate::tray::Tray>,
     /// Thème externe chargé : (nom, thème). Rechargé quand le réglage change.
@@ -999,6 +1001,7 @@ impl App {
             pause_par_focus: false,
             mpris: None,
             mpris_demande: false,
+            anti_veille: crate::veille::AntiVeille::new(),
             tray: None,
             theme_externe: None,
             fenetre_visible: true,
@@ -3627,6 +3630,14 @@ impl App {
         }
         self.traiter_mpris();
         self.traiter_tray(ctx);
+
+        // Anti-veille : écran allumé et machine éveillée tant que le lecteur lit (vidéo, audio
+        // ou flux réseau) ; relâché en pause, à l'arrêt et en fin de lecture. Ne coûte rien
+        // quand l'état ne change pas ; les appels D-Bus sont faits par un fil à part.
+        self.anti_veille.definir(crate::veille::doit_bloquer(
+            self.config.playback.empecher_veille,
+            self.player.state() == PlayerState::Playing,
+        ));
 
         // Vignettes de la barre de progression (module `vignettes`, fil de travail).
         self.traiter_vignettes(ctx);
