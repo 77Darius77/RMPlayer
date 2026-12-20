@@ -42,6 +42,62 @@ mod theme;
 mod tray;
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+/// Identifiant d'application donné au compositeur (`app_id` Wayland, `WM_CLASS` X11).
+///
+/// **Pourquoi c'est lui qui fait apparaître l'icône.** Sous Wayland, le client n'envoie pas
+/// d'image : KWin cherche le fichier `<app_id>.desktop` et prend son `Icon=` pour la barre des
+/// tâches et le coin de la barre de titre. Sans `app_id`, winit n'en déclare aucun et KWin
+/// affiche l'icône générique. La valeur doit donc rester égale au nom du lanceur installé par
+/// `tools/installer-association.sh` (`rmplayer.desktop`) et à son `StartupWMClass`.
+pub const APP_ID: &str = "rmplayer";
+
+/// Icône de fenêtre intégrée au binaire (`icon.png`, 256×256), décodée une seule fois.
+///
+/// Elle sert sous X11 (propriété `_NET_WM_ICON`) ; sous Wayland, winit 0.30 l'ignore et c'est
+/// `APP_ID` + le `.desktop` qui comptent. `None` si le PNG ne se décode pas : la fenêtre
+/// s'ouvre alors sans icône plutôt que de ne pas s'ouvrir.
+pub fn icone_fenetre() -> Option<Arc<egui::IconData>> {
+    static ICONE: OnceLock<Option<Arc<egui::IconData>>> = OnceLock::new();
+    ICONE
+        .get_or_init(|| {
+            eframe::icon_data::from_png_bytes(include_bytes!("../icon.png"))
+                .map(Arc::new)
+                .map_err(|e| tracing::warn!("Icône de fenêtre illisible : {e}"))
+                .ok()
+        })
+        .clone()
+}
+
+/// Le lanceur `<APP_ID>.desktop` est-il visible par le compositeur ?
+///
+/// Cherché là où KWin le cherche : `$XDG_DATA_HOME/applications` puis chaque dossier de
+/// `$XDG_DATA_DIRS`. Absent, l'icône ne peut pas apparaître sous Wayland : on le dit au
+/// journal avec le remède, au lieu de laisser un symptôme muet.
+fn lanceur_desktop_present() -> bool {
+    let nom = format!("applications/{APP_ID}.desktop");
+    let maison = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")));
+    let systeme = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    maison
+        .into_iter()
+        .chain(systeme.split(':').filter(|d| !d.is_empty()).map(PathBuf::from))
+        .any(|d| d.join(&nom).is_file())
+}
+
+/// Applique l'identifiant et l'icône de l'application à une fenêtre (principale ou détachée).
+pub fn identifier_fenetre(constructeur: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    let constructeur = constructeur.with_app_id(APP_ID);
+    match icone_fenetre() {
+        Some(icone) => constructeur.with_icon(icone),
+        None => constructeur,
+    }
+}
 
 /// Seuils de l'allocateur glibc, posés avant la création de tout fil.
 ///
@@ -1267,8 +1323,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // l'illusion d'un réglage appliqué. Pour une position fixe sous Wayland, c'est
     // une règle de fenêtre du compositeur qui s'en charge — `tools/regle-fenetre-kwin.sh`.
     let wayland = config::session_est_wayland();
+    if wayland && !lanceur_desktop_present() {
+        tracing::warn!(
+            "Session Wayland sans {APP_ID}.desktop installé : la barre des tâches et la barre de \
+             titre afficheront une icône générique. Remède : tools/installer-association.sh"
+        );
+    }
     let (taille_enregistree, position_enregistree) = config.interface.geometrie_de_demarrage();
-    let mut viewport = egui::ViewportBuilder::default()
+    let mut viewport = identifier_fenetre(egui::ViewportBuilder::default())
         .with_inner_size(taille_enregistree.unwrap_or([1280.0, 720.0]))
         .with_min_inner_size(crate::config::TAILLE_MIN_FENETRE)
         .with_title("RMPlayer — Lecteur Vidéo");
