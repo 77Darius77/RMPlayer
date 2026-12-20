@@ -54,7 +54,7 @@ pub fn afficher<'a>(
     let mut bascule = false;
     if detachee {
         let viewport = egui::ViewportId::from_hash_of(("rmplayer-fenetre", id));
-        let constructeur = egui::ViewportBuilder::default()
+        let constructeur = crate::identifier_fenetre(egui::ViewportBuilder::default())
             .with_title(format!("RMPlayer — {nom}"))
             .with_inner_size(taille_detachee)
             .with_min_inner_size([300.0, 160.0]);
