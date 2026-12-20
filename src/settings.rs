@@ -1427,6 +1427,19 @@ fn dessiner_video(app: &mut App, ui: &mut egui::Ui) {
             // d'origine et le repère, puis valider.
             app.crop_reglage = true;
         }
+        if ui
+            .checkbox(
+                &mut app.config.video.crop_auto,
+                "Rogner les bandes noires automatiquement à l'ouverture",
+            )
+            .on_hover_text(
+                "Mesure les bandes de chaque média à son ouverture et les retire, \n\
+                 sans déformer l'image (elle garde sa forme)",
+            )
+            .changed()
+        {
+            let _ = app.config.save();
+        }
         ui.horizontal(|ui| {
             if ui
                 .button("\u{E30C} Détecter automatiquement")

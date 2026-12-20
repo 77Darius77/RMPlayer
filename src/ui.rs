@@ -1018,6 +1018,7 @@ impl App {
                 // résolution n'est connue qu'à ce moment) et **avant** la
                 // construction de la chaîne, qui doit partir des bons réglages.
                 self.appliquer_regles(path, Some(info.resolution));
+                self.rogner_bandes_auto(path);
                 self.appliquer_filtres();
                 // Un DVD s'ouvre par un dossier, une image ou un lecteur : ce que retiennent les récents
                 // est la référence `dvd://…#titre`, qui rouvre exactement ce titre.
@@ -1029,6 +1030,44 @@ impl App {
                 self.error_message = Some(format!("Erreur: {}", e));
                 false
             }
+        }
+    }
+
+    /// Rognage automatique des bandes noires (`crop_auto`), à l'ouverture d'un média.
+    ///
+    /// Les quatre marges sont **toujours** réécrites, à zéro quand rien n'est détecté :
+    /// le recadrage est un réglage global, et celui d'un film ne doit pas rogner le suivant.
+    /// Le rapport d'aspect n'est pas touché : l'image rognée garde sa forme
+    /// (`VideoSettings::taille_utile`). Les flux réseau sont laissés tels quels (cinq
+    /// sauts dans un flux distant coûteraient plusieurs secondes, et un direct n'a pas
+    /// de durée sur laquelle répartir les mesures).
+    fn rogner_bandes_auto(&mut self, chemin: &Path) {
+        if !self.config.video.crop_auto {
+            return;
+        }
+        self.crop_reglage = false;
+        let local = !chemin.to_string_lossy().contains("://");
+        let (h, b, g, d) = if local && self.player.media_info().is_some_and(|i| i.resolution.0 > 0) {
+            let debut = std::time::Instant::now();
+            let mesure = self.player.detect_black_bars(5);
+            tracing::info!(
+                target: "kinterface",
+                "bandes noires (auto) : haut={} bas={} gauche={} droite={} en {} ms",
+                mesure.0, mesure.1, mesure.2, mesure.3,
+                debut.elapsed().as_millis()
+            );
+            mesure
+        } else {
+            (0, 0, 0, 0)
+        };
+        let v = &mut self.config.video;
+        let avant = (v.crop_top, v.crop_bottom, v.crop_left, v.crop_right);
+        (v.crop_top, v.crop_bottom, v.crop_left, v.crop_right) = (h, b, g, d);
+        if avant != (h, b, g, d) {
+            let _ = self.config.save();
+        }
+        if h + b + g + d > 0 {
+            self.annonce(&format!("Bandes noires rognées : haut {h}, bas {b}, gauche {g}, droite {d}"));
         }
     }
 
@@ -5030,6 +5069,15 @@ impl App {
                                 .map(|i| i.resolution)
                                 .filter(|(w, h)| *w > 0 && *h > 0)
                                 .unwrap_or((width, height));
+                            // Recadrage : la forme affichée est celle de l'image RESTANTE.
+                            // Partir de la résolution d'origine étirait l'image rognée de
+                            // ses bandes jusqu'au rapport d'origine (déformation). Pendant
+                            // le réglage, l'image d'origine est montrée avec le repère.
+                            let native = if self.crop_reglage {
+                                native
+                            } else {
+                                self.config.video.taille_utile(native)
+                            };
                             // Rapport d'aspect imposé : il Remplace celui du média pour
                             // le calcul des dimensions affichées. C'est une déformation
                             // VOLONTAIRE (corriger un encodage mal étiqueté, remplir

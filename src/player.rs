@@ -4010,6 +4010,13 @@ impl VideoPlayer {
         // Pompe quelques images : après un seek, les premières peuvent précéder la
         // cible (elles sont jetées par `accept_pts`).
         let mut derniere = None;
+        // `pump_video_frame` borne son travail (512 paquets, audio compris) : après un saut
+        // précis dans un flux à GOP long, il peut rendre la main sans image alors que la
+        // cible n'est pas atteinte. Ce n'est pas une fin de flux : on relance quelques fois
+        // (sans cela, trois échantillons sur cinq de la détection des bandes noires
+        // revenaient vides sur un WEBRIP 720p, et la médiane de deux mesures prenait la
+        // plus grande — une scène de générique — pour une bande).
+        let mut vides = 0;
         for _ in 0..64 {
             match self.pump_video_frame() {
                 // Image décodée avant la coupure (file non vidée sans saut) : écartée.
@@ -4021,7 +4028,14 @@ impl VideoPlayer {
                         break;
                     }
                 }
-                None => break,
+                None if !self.eof && vides < 16 => {
+                    vides += 1;
+                    continue;
+                }
+                None => {
+                    tracing::debug!("dump_frame_at : plus d'image (état {:?}, fin {})", self.state, self.eof);
+                    break;
+                }
             }
         }
         self.rendu_yuv = yuv_avant;
@@ -4060,6 +4074,7 @@ impl VideoPlayer {
             let fraction = (i as f64 + 0.5) / n as f64;
             let t = (duree as f64 * fraction) as u64;
             let Some(frame) = self.dump_frame_at(t) else {
+                tracing::debug!("bandes noires : aucune image à {} ms", t);
                 continue;
             };
             if frame.width < 8 || frame.height < 8 {
@@ -4067,7 +4082,12 @@ impl VideoPlayer {
             }
             // Seuil de « noir » : 18/255 (les bandes d'un film sont presque toujours
             // à 16 ou 0, alors qu'un ciel nocturne monte plus haut).
-            mesures.push(bordures_sombres(frame.octets_rgba(), frame.width, frame.height, 18));
+            let mesure = bordures_sombres(frame.octets_rgba(), frame.width, frame.height, 18);
+            tracing::debug!(
+                "bandes noires : échantillon à {} ms (image {} ms, {}x{}) → {:?}",
+                t, frame.pts_ms, frame.width, frame.height, mesure
+            );
+            mesures.push(mesure);
         }
 
         // Restauration de l'état.
@@ -4086,7 +4106,10 @@ impl VideoPlayer {
             }
             let mut v = valeurs;
             v.sort_unstable();
-            v[v.len() / 2]
+            // Médiane BASSE : avec un nombre pair de mesures (un échantillon illisible),
+            // on garde la plus petite des deux du milieu. Rogner trop peu laisse un liseré ;
+            // rogner trop coupe de l'image.
+            v[(v.len() - 1) / 2]
         };
         let (h, b, g, d) = if mesures.is_empty() {
             (0, 0, 0, 0)
