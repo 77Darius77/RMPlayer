@@ -373,6 +373,11 @@ pub struct VideoSettings {
     pub crop_left: u32,
     #[serde(default)]
     pub crop_right: u32,
+    /// Détecter et rogner les bandes noires à l'ouverture de chaque média. Remplace les
+    /// quatre valeurs ci-dessus à chaque chargement (remises à zéro sans bande), pour
+    /// qu'un recadrage ne passe jamais d'un film à l'autre.
+    #[serde(default = "default_vrai")]
+    pub crop_auto: bool,
     /// Zoom numérique, 1,0 = image entière (filtre `crop` + `scale`).
     /// 1,5 affiche la moitié centrale agrandie — utile pour un plan large.
     #[serde(default = "default_zoom")]
@@ -443,6 +448,22 @@ impl VideoSettings {
     /// Vrai si un recadrage (bandes noires) est demandé.
     pub fn crop_active(&self) -> bool {
         self.crop_top + self.crop_bottom + self.crop_left + self.crop_right > 0
+    }
+
+    /// Dimensions de l'image après le recadrage, pour une image `native`.
+    ///
+    /// C'est la forme à **afficher** : sans elle, l'interface calculait la taille affichée
+    /// sur la résolution d'origine, et une image rognée de ses bandes (1280×536 tirée de
+    /// 1280×720) était étirée en 16:9. Les bornes sont celles du filtre `crop` construit
+    /// par le lecteur (chaque marge ≤ 4096, au moins 16 pixels restants).
+    pub fn taille_utile(&self, native: (u32, u32)) -> (u32, u32) {
+        if !self.crop_active() {
+            return native;
+        }
+        let marge = |v: u32| v.min(4096);
+        let largeur = native.0.saturating_sub(marge(self.crop_left) + marge(self.crop_right)).max(16);
+        let hauteur = native.1.saturating_sub(marge(self.crop_top) + marge(self.crop_bottom)).max(16);
+        (largeur, hauteur)
     }
 
     /// Vrai si l'image est recadrée ou déformée : le rapport d'aspect affiché ne
@@ -1760,6 +1781,7 @@ impl Default for VideoSettings {
             shaders_enabled: true,
             aspect: AspectMode::default(),
             custom_aspect: default_custom_aspect(),
+            crop_auto: true,
             crop_top: 0,
             crop_bottom: 0,
             crop_left: 0,
@@ -2689,6 +2711,27 @@ mod tests {
         let partielle: InterfaceSettings =
             serde_json::from_str(r#"{"window_pos": [120.0, 80.0]}"#).unwrap();
         assert_eq!(partielle.geometrie_de_demarrage().1, Some([120.0, 80.0]));
+    }
+
+    #[test]
+    fn la_taille_utile_retire_le_recadrage_sans_changer_la_forme_restante() {
+        let mut v = VideoSettings::default();
+        assert_eq!(v.taille_utile((1280, 720)), (1280, 720), "sans recadrage : inchangée");
+        // Letterbox 2,39:1 dans du 16:9 : l'image restante est 1280×536, pas 16:9.
+        v.crop_top = 92;
+        v.crop_bottom = 92;
+        assert_eq!(v.taille_utile((1280, 720)), (1280, 536));
+        // Mêmes bornes que le filtre `crop` du lecteur : au moins 16 pixels restants.
+        v.crop_left = 700;
+        v.crop_right = 700;
+        assert_eq!(v.taille_utile((1280, 720)), (16, 536));
+    }
+
+    #[test]
+    fn le_rognage_automatique_est_actif_par_defaut_meme_dans_une_ancienne_configuration() {
+        assert!(VideoSettings::default().crop_auto);
+        let v: VideoSettings = serde_json::from_str("{}").expect("configuration vide");
+        assert!(v.crop_auto);
     }
 
     #[test]
