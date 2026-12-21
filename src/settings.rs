@@ -3181,6 +3181,27 @@ fn dessiner_lecture(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
+    sous_section(ui, "Écran et mise en veille", |ui| {
+        if ui
+            .checkbox(
+                &mut app.config.playback.empecher_veille,
+                "Empêcher la mise en veille et l'extinction de l'écran pendant la lecture",
+            )
+            .on_hover_text(
+                "Vidéo, audio ou flux réseau : le bureau ne verrouille pas, n'éteint pas \
+                 l'écran et ne met pas la machine en veille tant que la lecture continue. \
+                 Relâché en pause, à l'arrêt et à la fermeture.",
+            )
+            .changed()
+        {
+            let _ = app.config.save();
+            tracing::info!(
+                "Anti-veille (préférences) : {}",
+                app.config.playback.empecher_veille
+            );
+        }
+    });
+
     sous_section(ui, "Playlist", |ui| {
         // Les deux modes sont ici **et** dans le panneau (boutons d'état) : la
         // préférence est l'endroit où on les cherche, le panneau l'endroit où on
@@ -3575,5 +3596,6 @@ fn lecture_modifiee(app: &App) -> bool {
         || a.ab_repetitions != d.ab_repetitions
         || a.ab_delay_ms != d.ab_delay_ms
         || a.priority != d.priority
+        || a.empecher_veille != d.empecher_veille
         || crate::systeme::autostart_actif()
 }

@@ -1685,6 +1685,14 @@ pub struct PlaybackSettings {
     /// Priorité d'ordonnancement du processus (« Élevée » aide en 4K).
     #[serde(default)]
     pub priority: crate::systeme::Priorite,
+    /// **Empêcher la mise en veille** et l'extinction de l'écran pendant la lecture (vidéo,
+    /// audio, flux réseau), relâché en pause, à l'arrêt et à la fermeture (`src/veille.rs`).
+    #[serde(default = "default_empecher_veille")]
+    pub empecher_veille: bool,
+}
+
+fn default_empecher_veille() -> bool {
+    true
 }
 
 /// Plafonds des deux réglages de la répétition A-B (un fichier édité à la main ne doit pas
@@ -1897,6 +1905,7 @@ impl Default for PlaybackSettings {
             ab_repetitions: 0,
             ab_delay_ms: 0,
             priority: crate::systeme::Priorite::default(),
+            empecher_veille: default_empecher_veille(),
         }
     }
 }

@@ -243,6 +243,24 @@ gdbus call --session --dest org.mpris.MediaPlayer2.rmplayer \
 Sans bus de session (session minimale, banc d'essai), le lecteur fonctionne normalement :
 MPRIS est simplement indisponible, et le journal le dit.
 
+### Pas de mise en veille pendant la lecture
+
+Tant que le lecteur **lit** (vidéo, audio ou flux réseau), RMPlayer demande au bureau de ne pas
+verrouiller la session, ne pas éteindre l'écran et ne pas mettre la machine en veille
+(`org.freedesktop.ScreenSaver` et `org.freedesktop.PowerManagement.Inhibit`, à défaut le portail
+`org.freedesktop.portal.Inhibit`). La demande est relâchée en pause, à l'arrêt, en fin de lecture
+et à la fermeture. Les appels D-Bus passent par un fil à part (`src/veille.rs`), jamais par
+l'interface. Réglage : *Préférences ▸ Lecture ▸ Écran et mise en veille*
+(`playback.empecher_veille`, activé par défaut).
+
+Sous Plasma, l'applet Batterie et luminosité affiche « RMPlayer : Lecture en cours » ; PowerDevil
+n'applique une inhibition qu'**après 5 s**, une pause brève ne change donc rien. Vérification :
+
+```bash
+busctl --user call org.kde.Solid.PowerManagement /org/kde/Solid/PowerManagement/PolicyAgent \
+  org.kde.Solid.PowerManagement.PolicyAgent ListInhibitions
+```
+
 ### Ouvrir un fichier : association et instance unique
 
 ```bash

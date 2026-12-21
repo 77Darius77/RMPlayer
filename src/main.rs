@@ -40,6 +40,7 @@ mod systeme;
 mod style;
 mod theme;
 mod tray;
+mod veille;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
