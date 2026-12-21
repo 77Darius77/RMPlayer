@@ -4093,9 +4093,15 @@ impl VideoPlayer {
         // Restauration de l'état.
         self.filters_description = filtre_avant;
         self.audio_filters = None;
+        // Le démultiplexeur est resté sur le dernier échantillon (vers 90 % du film) :
+        // sans ce retour, la lecture repartait de là au lieu du début (ou de la position
+        // reprise), puisque la détection tourne à chaque ouverture (`crop_auto`).
+        if let Err(e) = self.seek(position) {
+            tracing::warn!("bandes noires : retour à {} ms impossible : {}", position, e);
+        }
         self.state = etat;
         self.current_position_ms = position;
-        self.generation = generation + 1;
+        self.generation = generation.wrapping_add(2);
 
         // Médiane par bord, arrondie à des valeurs paires. Une bande plus petite que
         // 1 % de la dimension est ignorée : ce n'est pas une bande mais du contenu
